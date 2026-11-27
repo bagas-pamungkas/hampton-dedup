@@ -1,26 +1,24 @@
 /* ============================================================================
-   SCRIPT DATA PROFILING & VALIDASI KUALITAS DATA NASABAH INDIVIDU (SSMS) - v2
+   SCRIPT DATA PROFILING & VALIDASI KUALITAS DATA NASABAH INDIVIDU (SSMS) - v3
    ============================================================================
-   Target skala : ~1.3 juta baris (optimasi single-pass scan + WITH (NOLOCK))
+   Target skala : ~1.3 juta baris
+   Optimasi     : 100% pure VARCHAR (tanpa konversi NVARCHAR), TRANSLATE() 1-pass,
+                  pre-aggregasi GROUP BY nilai mentah sebelum fungsi string,
+                  dan menghindari inlining CROSS APPLY bertingkat.
    Hak akses    : 100% READ-ONLY (pure SELECT, tanpa #temp table / DDL / DML)
-   Kompatibilitas: SQL Server 2016 / 2017 / 2019 / 2022
-
-   Diperkuat dengan standar publik Indonesia:
-   - Kemendagri 38 kode provinsi NIK (termasuk DOB Papua 93-96) + kalender kabisat
-   - DJP struktur NPWP 15 digit (cek all-zero, WP Badan 01/02/03, KPP 000, sequential)
-   - KSEI struktur SID 15 karakter (IDD/IDF + DDMM + deteksi non-individu CPD/MFD/dll)
-   - Kominfo prefix seluler Indonesia (081/082/083/085/087/088/089, +6208, ekor dummy)
-   - RFC/OWASP struktur email + deteksi typo domain, disposable, SLD kosong, non-ASCII
-   - Deteksi NBSP CHAR(160), notasi ilmiah Excel (E+), dan placeholder Indonesia
+   Kompatibilitas: SQL Server 2017 / 2019 / 2022 (mendukung UTF-8 & Latin1)
 
    CARA PAKAI DI SSMS:
    1. Tekan Ctrl + H (Find & Replace).
    2. Ganti semua:  dbo.NAMA_TABEL
       dengan nama schema.tabel asli Anda (contoh: dbo.tb_nasabah).
-   3. Jalankan sekaligus (F5), ATAU blok/sorot per bagian lalu tekan F5.
+   3. Blok/sorot per bagian lalu tekan F5.
 
-   Kolom yang diasumsikan ada pada tabel:
-     cif, name, sex, birthdate, ktp, sid, npwp, mother_name, hp, email
+   CATATAN PRIVASI (PII):
+   - Bagian 1, 2, 3.1, 3.2A, 3.3A, 3.4A, 3.4B, 3.5A, 3.5B, 3.6, 3.7A, 3.7B,
+     3.7C, 3.8A, 3.8B, dan Bagian 4 = 100% AGREGAT (tidak menampilkan data mentah).
+   - Bagian 3.2B, 3.3B, 3.4C, 3.8C, dan Bagian 5 menampilkan sampel nilai mentah;
+     SKIP bagian tersebut jika kebijakan melarang menampilkan PII di layar.
    ============================================================================ */
 
 
@@ -29,31 +27,30 @@
    ============================================================================ */
 
 -- 1A. Ringkasan Populasi Baris vs CIF Unik
+WITH cif_raw AS (
+    SELECT
+        LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   '))) AS cif_clean,
+        COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   ')))
+)
 SELECT
-    COUNT(*)                                                                AS total_rows,
-    SUM(CASE WHEN cif IS NULL
-               OR LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = ''
-             THEN 1 ELSE 0 END)                                             AS cif_null_or_blank_rows,
-    COUNT(DISTINCT NULLIF(
-        LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))),
-        ''
-    ))                                                                      AS distinct_cif,
-    CAST(1.0 * COUNT(*) / NULLIF(COUNT(DISTINCT NULLIF(
-        LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))),
-        ''
-    )), 0) AS DECIMAL(10, 2))                                               AS avg_rows_per_cif
-FROM dbo.NAMA_TABEL WITH (NOLOCK);
+    SUM(cnt)                                                                AS total_rows,
+    COALESCE(SUM(CASE WHEN cif_clean IS NULL OR cif_clean = '' THEN cnt ELSE 0 END), 0) AS cif_null_or_blank_rows,
+    SUM(CASE WHEN cif_clean IS NOT NULL AND cif_clean <> '' THEN 1 ELSE 0 END)          AS distinct_cif,
+    CAST(1.0 * SUM(cnt) / NULLIF(SUM(CASE WHEN cif_clean IS NOT NULL AND cif_clean <> '' THEN 1 ELSE 0 END), 0) AS DECIMAL(10, 2)) AS avg_rows_per_cif
+FROM cif_raw;
 
 
 -- 1B. Distribusi Jumlah Baris per CIF (1 row, 2 rows, dst.)
 WITH cif_counts AS (
     SELECT
-        LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) AS cif_clean,
+        LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   '))) AS cif_clean,
         COUNT(*) AS row_cnt
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     WHERE cif IS NOT NULL
-      AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) <> ''
-    GROUP BY LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))
+      AND LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   '))) <> ''
+    GROUP BY LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   ')))
 )
 SELECT
     CASE
@@ -81,25 +78,23 @@ ORDER BY MIN(row_cnt);
 
 
 -- 1C. Konsistensi Atribut dalam 1 CIF yang Muncul >1 Baris
---     Mengecek apakah CIF multi-row memang hanya beda HP/Email (wajar),
---     atau ada konflik identitas inti (Name/Sex/Birthdate/KTP/SID/NPWP/Mother Name).
 WITH per_cif AS (
     SELECT
-        LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) AS cif_clean,
+        LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   ')))  AS cif_clean,
         COUNT(*) AS row_cnt,
-        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(REPLACE(name, CHAR(160), ' ')))), ''))        AS dist_name,
-        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' ')))), ''))         AS dist_sex,
-        COUNT(DISTINCT birthdate)                                                             AS dist_birthdate,
-        COUNT(DISTINCT NULLIF(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(ktp, CHAR(160), ' '))), ' ', ''), '-', ''), '.', ''), '')) AS dist_ktp,
-        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(REPLACE(sid, CHAR(160), ' ')))), ''))         AS dist_sid,
-        COUNT(DISTINCT NULLIF(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(npwp, CHAR(160), ' '))), '.', ''), '-', ''), ' ', ''), '')) AS dist_npwp,
-        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(REPLACE(mother_name, CHAR(160), ' ')))), '')) AS dist_mother_name,
-        COUNT(DISTINCT NULLIF(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))), ' ', ''), '-', ''), '(', ''), ')', ''), '')) AS dist_hp,
-        COUNT(DISTINCT NULLIF(LOWER(LTRIM(RTRIM(REPLACE(email, CHAR(160), ' ')))), ''))       AS dist_email
+        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(name))), ''))               AS dist_name,
+        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(sex))), ''))                AS dist_sex,
+        COUNT(DISTINCT birthdate)                                           AS dist_birthdate,
+        COUNT(DISTINCT NULLIF(REPLACE(TRANSLATE(ktp, ' -.', '   '), ' ', ''), '')) AS dist_ktp,
+        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(sid))), ''))                AS dist_sid,
+        COUNT(DISTINCT NULLIF(REPLACE(TRANSLATE(npwp, ' -.', '   '), ' ', ''), '')) AS dist_npwp,
+        COUNT(DISTINCT NULLIF(UPPER(LTRIM(RTRIM(mother_name))), ''))        AS dist_mother_name,
+        COUNT(DISTINCT NULLIF(REPLACE(TRANSLATE(hp, ' -().', '     '), ' ', ''), '')) AS dist_hp,
+        COUNT(DISTINCT NULLIF(LOWER(LTRIM(RTRIM(email))), ''))              AS dist_email
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     WHERE cif IS NOT NULL
-      AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) <> ''
-    GROUP BY LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))
+      AND LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   '))) <> ''
+    GROUP BY LTRIM(RTRIM(TRANSLATE(cif, CHAR(9) + CHAR(10) + CHAR(13), '   ')))
     HAVING COUNT(*) > 1
 )
 SELECT
@@ -130,34 +125,34 @@ WITH agg AS (
         COUNT(*) AS total_rows,
 
         SUM(CASE WHEN cif IS NULL THEN 1 ELSE 0 END) AS cif_null,
-        SUM(CASE WHEN cif IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(cif, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS cif_blank,
+        SUM(CASE WHEN cif IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(cif, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS cif_blank,
 
         SUM(CASE WHEN name IS NULL THEN 1 ELSE 0 END) AS name_null,
-        SUM(CASE WHEN name IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(name, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS name_blank,
+        SUM(CASE WHEN name IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(name, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS name_blank,
 
         SUM(CASE WHEN sex IS NULL THEN 1 ELSE 0 END) AS sex_null,
-        SUM(CASE WHEN sex IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(sex, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS sex_blank,
+        SUM(CASE WHEN sex IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(sex, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS sex_blank,
 
         SUM(CASE WHEN birthdate IS NULL THEN 1 ELSE 0 END) AS birthdate_null,
         0 AS birthdate_blank,
 
         SUM(CASE WHEN ktp IS NULL THEN 1 ELSE 0 END) AS ktp_null,
-        SUM(CASE WHEN ktp IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(ktp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS ktp_blank,
+        SUM(CASE WHEN ktp IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(ktp, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS ktp_blank,
 
         SUM(CASE WHEN sid IS NULL THEN 1 ELSE 0 END) AS sid_null,
-        SUM(CASE WHEN sid IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(sid, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS sid_blank,
+        SUM(CASE WHEN sid IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(sid, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS sid_blank,
 
         SUM(CASE WHEN npwp IS NULL THEN 1 ELSE 0 END) AS npwp_null,
-        SUM(CASE WHEN npwp IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(npwp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS npwp_blank,
+        SUM(CASE WHEN npwp IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(npwp, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS npwp_blank,
 
         SUM(CASE WHEN mother_name IS NULL THEN 1 ELSE 0 END) AS mother_name_null,
-        SUM(CASE WHEN mother_name IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(mother_name, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS mother_name_blank,
+        SUM(CASE WHEN mother_name IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(mother_name, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS mother_name_blank,
 
         SUM(CASE WHEN hp IS NULL THEN 1 ELSE 0 END) AS hp_null,
-        SUM(CASE WHEN hp IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(hp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS hp_blank,
+        SUM(CASE WHEN hp IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(hp, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS hp_blank,
 
         SUM(CASE WHEN email IS NULL THEN 1 ELSE 0 END) AS email_null,
-        SUM(CASE WHEN email IS NOT NULL AND LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(email, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) = '' THEN 1 ELSE 0 END) AS email_blank
+        SUM(CASE WHEN email IS NOT NULL AND LTRIM(RTRIM(TRANSLATE(email, CHAR(9)+CHAR(10)+CHAR(13), '   '))) = '' THEN 1 ELSE 0 END) AS email_blank
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
 )
 SELECT
@@ -195,9 +190,9 @@ ORDER BY v.ord;
 SELECT
     CASE
         WHEN sex IS NULL                                                        THEN 'NULL'
-        WHEN LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' '))) = ''                    THEN 'BLANK / SPASI'
+        WHEN LTRIM(RTRIM(sex)) = ''                                             THEN 'BLANK / SPASI'
         WHEN sex COLLATE Latin1_General_BIN2 IN ('M', 'F')                      THEN 'VALID (M/F)'
-        WHEN UPPER(LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' ')))) IN ('M', 'F')    THEN 'PERLU CLEANUP (lowercase / spasi)'
+        WHEN UPPER(LTRIM(RTRIM(sex))) IN ('M', 'F')                             THEN 'PERLU CLEANUP (lowercase / spasi)'
         ELSE 'INVALID (BUKAN M/F)'
     END                                                                         AS status_sex,
     CASE WHEN sex IS NULL THEN '<NULL>' ELSE '[' + sex + ']' END COLLATE Latin1_General_BIN2 AS raw_value,
@@ -208,9 +203,9 @@ FROM dbo.NAMA_TABEL WITH (NOLOCK)
 GROUP BY
     CASE
         WHEN sex IS NULL                                                        THEN 'NULL'
-        WHEN LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' '))) = ''                    THEN 'BLANK / SPASI'
+        WHEN LTRIM(RTRIM(sex)) = ''                                             THEN 'BLANK / SPASI'
         WHEN sex COLLATE Latin1_General_BIN2 IN ('M', 'F')                      THEN 'VALID (M/F)'
-        WHEN UPPER(LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' ')))) IN ('M', 'F')    THEN 'PERLU CLEANUP (lowercase / spasi)'
+        WHEN UPPER(LTRIM(RTRIM(sex))) IN ('M', 'F')                             THEN 'PERLU CLEANUP (lowercase / spasi)'
         ELSE 'INVALID (BUKAN M/F)'
     END,
     CASE WHEN sex IS NULL THEN '<NULL>' ELSE '[' + sex + ']' END COLLATE Latin1_General_BIN2,
@@ -224,22 +219,25 @@ ORDER BY jumlah_baris DESC;
 WITH bd AS (
     SELECT
         birthdate,
+        COUNT(*) AS cnt,
         CASE
             WHEN birthdate IS NULL THEN NULL
             ELSE (CONVERT(INT, CONVERT(CHAR(8), GETDATE(), 112))
                 - CONVERT(INT, CONVERT(CHAR(8), birthdate, 112))) / 10000
         END AS umur
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY birthdate
 )
 SELECT
     status_birthdate,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total,
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total,
     MIN(birthdate)                                                              AS min_date,
     MAX(birthdate)                                                              AS max_date
 FROM (
     SELECT
         birthdate,
+        cnt,
         CASE
             WHEN birthdate IS NULL                                                          THEN '1. NULL'
             WHEN birthdate > CAST(GETDATE() AS DATE)                                        THEN '2. INVALID - TANGGAL MASA DEPAN (> HARI INI)'
@@ -256,7 +254,7 @@ GROUP BY status_birthdate
 ORDER BY status_birthdate;
 
 
--- 3.2B. BIRTHDATE — Top 20 Tanggal Lahir Paling Sering Muncul (deteksi tanggal dummy)
+-- 3.2B. [PII-RINGAN] BIRTHDATE — Top 20 Tanggal Lahir Paling Sering Muncul
 SELECT TOP 20
     birthdate,
     COUNT(*)                                                                    AS jumlah_baris,
@@ -268,124 +266,121 @@ ORDER BY jumlah_cif DESC, jumlah_baris DESC;
 
 
 -- ----------------------------------------------------------------------------
--- 3.3A. HP — Validitas Nomor HP (Kominfo prefix, all-zero, ekor dummy, +6208, Excel E+)
+-- 3.3A. HP — Validitas Nomor HP (OPTIMIZED: pure VARCHAR + TRANSLATE + pre-GROUP BY)
 -- ----------------------------------------------------------------------------
-WITH hp_prep AS (
+WITH hp_dist AS (
+    -- Pre-aggregasi dulu agar NULL & nomor duplikat/dummy hanya diproses 1x
+    SELECT hp, COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY hp
+),
+hp_step1 AS (
     SELECT
+        cnt,
+        hp,
+        LTRIM(RTRIM(TRANSLATE(hp, CHAR(9) + CHAR(10) + CHAR(13), '   ')))       AS hp_trim,
+        REPLACE(TRANSLATE(hp, CHAR(9) + CHAR(10) + CHAR(13) + '-().', '       '), ' ', '') AS hp_s
+    FROM hp_dist
+),
+hp_step2 AS (
+    SELECT
+        cnt,
         hp,
         hp_trim,
-        hp_stripped,
-        hp_digits,
+        hp_s,
+        REPLACE(hp_s, '+', '')                                                  AS hp_d,
         CASE
-            WHEN hp_stripped LIKE '+628%' THEN '0' + SUBSTRING(hp_digits, 3, 50)
-            WHEN hp_stripped LIKE '628%'  THEN '0' + SUBSTRING(hp_digits, 3, 50)
-            WHEN hp_stripped LIKE '08%'   THEN hp_digits
+            WHEN hp_s LIKE '+628%' THEN '0' + SUBSTRING(hp_s, 4, 50)
+            WHEN hp_s LIKE '628%'  THEN '0' + SUBSTRING(hp_s, 3, 50)
+            WHEN hp_s LIKE '08%'   THEN hp_s
             ELSE ''
-        END AS hp_id_norm
-    FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(hp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) AS hp_trim
-    ) a
-    CROSS APPLY (
-        SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(a.hp_trim, ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') AS hp_stripped
-    ) b
-    CROSS APPLY (
-        SELECT REPLACE(b.hp_stripped, '+', '') AS hp_digits
-    ) c
+        END                                                                     AS hp_norm
+    FROM hp_step1
 )
 SELECT
     status_hp,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN hp IS NULL                                                     THEN '01. NULL'
             WHEN hp_trim = ''                                                   THEN '02. BLANK / SPASI'
-            WHEN hp_digits = ''                                                 THEN '05. INVALID - DUMMY / TEKS PLACEHOLDER'
-            WHEN hp_digits NOT LIKE '%[^0]%'                                    THEN '03. INVALID - HANYA NOL (0 / 00000...)'
-            WHEN LEN(hp_digits) >= 2 AND REPLACE(hp_digits, LEFT(hp_digits, 1), '') = ''
-                                                                                THEN '04. INVALID - ANGKA BERULANG (1111.../8888.../9999...)'
+            WHEN hp_d = ''                                                      THEN '05. INVALID - DUMMY / TEKS PLACEHOLDER'
+            WHEN hp_d NOT LIKE '%[^0]%'                                         THEN '03. INVALID - HANYA NOL (0 / 00000...)'
+            WHEN LEN(hp_d) >= 2 AND REPLACE(hp_d, LEFT(hp_d, 1), '') = ''       THEN '04. INVALID - ANGKA BERULANG (1111.../8888.../9999...)'
             WHEN UPPER(hp_trim) IN ('-', '.', 'NA', 'N/A', 'NONE', 'NULL', 'TIDAK ADA', 'NO HP', 'BELUM ADA', 'KOSONG', 'XXX', 'DUMMY', 'TEST')
                  OR (LEN(hp_trim) >= 2 AND REPLACE(hp_trim, LEFT(hp_trim, 1), '') = '')
                                                                                 THEN '05. INVALID - DUMMY / TEKS PLACEHOLDER'
             WHEN hp_trim LIKE '%[/,;]%'                                         THEN '06. INVALID - MULTIPLE NOMOR DALAM 1 CELL'
-            WHEN UPPER(hp_trim) LIKE '%[0-9]E+[0-9]%' OR UPPER(hp_trim) LIKE '%[0-9]E-[0-9]%'
-                                                                                THEN '07. INVALID - NOTASI ILMIAH EXCEL (E+)'
-            WHEN hp_digits LIKE '%[^0-9]%' OR CHARINDEX('+', hp_stripped, 2) > 0
-                                                                                THEN '08. INVALID - MENGANDUNG HURUF / SIMBOL ANEH'
-            WHEN hp_id_norm <> ''
-                 AND (
-                     (LEN(hp_id_norm) >= 5 AND REPLACE(SUBSTRING(hp_id_norm, 3, 50), SUBSTRING(hp_id_norm, 3, 1), '') = '')
-                     OR (LEN(hp_id_norm) >= 8 AND REPLACE(SUBSTRING(hp_id_norm, 5, 50), SUBSTRING(hp_id_norm, 5, 1), '') = '')
-                     OR (LEN(hp_id_norm) >= 8 AND REPLACE(SUBSTRING(hp_id_norm, 3, 50), SUBSTRING(hp_id_norm, 3, 2), '') = '')
-                     OR hp_id_norm IN ('0812345678', '08123456789', '081234567890', '081234567891', '081234567899', '080123456789', '08987654321', '089876543210')
-                 )                                                              THEN '09. INVALID - POLA HP DUMMY (08000.../0812000.../08121212.../08123456789)'
-            WHEN LEN(hp_digits) < 9                                             THEN '10. INVALID - TERLALU PENDEK (< 9 DIGIT)'
-            WHEN LEN(hp_digits) > 15                                            THEN '11. INVALID - TERLALU PANJANG (> 15 DIGIT)'
-            WHEN hp_id_norm <> ''
-                 AND LEN(hp_id_norm) BETWEEN 10 AND 14
-                 AND (LEFT(hp_id_norm, 3) NOT IN ('081', '082', '083', '085', '087', '088', '089')
-                      OR SUBSTRING(hp_id_norm, 4, 1) = '0')                     THEN '12. INVALID - PREFIX OPERATOR TIDAK TERDAFTAR (080x/084x/086x/08x0)'
-            WHEN hp_id_norm <> '' AND LEN(hp_id_norm) BETWEEN 10 AND 14         THEN '17. VALID - HP INDONESIA (08xx / 628xx / +628xx, 10-14 DIGIT)'
-            WHEN (hp_stripped LIKE '+6208%' OR hp_stripped LIKE '6208%' OR hp_stripped LIKE '00628%')
-                 AND LEN(hp_digits) BETWEEN 12 AND 16                           THEN '13. SUSPECT - FORMAT +6208 / 6208 / 00628 (KELEBIHAN 0 / PERLU NORMALISASI)'
-            WHEN hp_stripped LIKE '8%' AND LEN(hp_digits) BETWEEN 9 AND 13      THEN '14. SUSPECT - KURANG ANGKA 0 DI DEPAN (diawali 8, mis. 812...)'
-            WHEN hp_stripped LIKE '0%' AND hp_stripped NOT LIKE '08%'           THEN '15. SUSPECT - TELEPON RUMAH / LANDLINE (021/022/dll)'
-            ELSE                                                                     '16. SUSPECT - NOMOR LUAR NEGERI / PREFIX LAIN'
+            WHEN hp_trim LIKE '%[0-9][Ee][+-][0-9]%'                            THEN '07. INVALID - NOTASI ILMIAH EXCEL (E+)'
+            WHEN hp_d LIKE '%[^0-9]%' OR CHARINDEX('+', hp_s, 2) > 0            THEN '08. INVALID - MENGANDUNG HURUF / SIMBOL ANEH'
+            WHEN LEN(hp_d) < 9                                                  THEN '10. INVALID - TERLALU PENDEK (< 9 DIGIT)'
+            WHEN LEN(hp_d) > 15                                                 THEN '11. INVALID - TERLALU PANJANG (> 15 DIGIT)'
+            WHEN (hp_s LIKE '+6208%' OR hp_s LIKE '6208%' OR hp_s LIKE '00628%')
+                                                                                THEN '13. SUSPECT - FORMAT +6208 / 6208 / 00628 (KELEBIHAN 0 / PERLU NORMALISASI)'
+            WHEN hp_s LIKE '8%' AND LEN(hp_d) BETWEEN 9 AND 13                  THEN '14. SUSPECT - KURANG ANGKA 0 DI DEPAN (diawali 8, mis. 812...)'
+            WHEN hp_s LIKE '0%' AND hp_s NOT LIKE '08%'                         THEN '15. SUSPECT - TELEPON RUMAH / LANDLINE (021/022/dll)'
+            WHEN hp_norm = ''                                                   THEN '16. SUSPECT - NOMOR LUAR NEGERI / PREFIX LAIN'
+            WHEN LEN(hp_norm) < 10                                              THEN '10. INVALID - TERLALU PENDEK (< 9 DIGIT / < 10 DIGIT 08xx)'
+            WHEN LEN(hp_norm) > 14                                              THEN '11. INVALID - TERLALU PANJANG (> 14 DIGIT 08xx)'
+            WHEN REPLACE(SUBSTRING(hp_norm, 5, 50), SUBSTRING(hp_norm, 5, 1), '') = ''
+                 OR REPLACE(SUBSTRING(hp_norm, 3, 50), SUBSTRING(hp_norm, 3, 2), '') = ''
+                 OR hp_norm IN ('0812345678', '08123456789', '081234567890', '081234567891', '081234567899', '080123456789', '08987654321', '089876543210')
+                                                                                THEN '09. INVALID - POLA HP DUMMY (08000.../0812000.../08121212.../08123456789)'
+            WHEN LEFT(hp_norm, 3) NOT IN ('081', '082', '083', '085', '087', '088', '089')
+                 OR SUBSTRING(hp_norm, 4, 1) = '0'                              THEN '12. INVALID - PREFIX OPERATOR TIDAK TERDAFTAR (080x/084x/086x/08x0)'
+            ELSE                                                                     '17. VALID - HP INDONESIA (08xx / 628xx / +628xx, 10-14 DIGIT)'
         END AS status_hp
-    FROM hp_prep
+    FROM hp_step2
 ) x
 GROUP BY status_hp
 ORDER BY status_hp;
 
 
--- 3.3B. HP — Top 20 Nomor HP yang Dipakai di Banyak CIF (deteksi dummy / nomor cabang / sales)
+-- 3.3B. [PII - SKIP JIKA KETAT] HP — Top 20 Nomor HP di Banyak CIF
 SELECT TOP 20
     LTRIM(RTRIM(hp))                                                            AS hp_raw,
     COUNT(*)                                                                    AS jumlah_baris,
     COUNT(DISTINCT cif)                                                         AS jumlah_cif
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
-WHERE hp IS NOT NULL AND LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))) <> ''
+WHERE hp IS NOT NULL AND LTRIM(RTRIM(hp)) <> ''
 GROUP BY LTRIM(RTRIM(hp))
 ORDER BY jumlah_cif DESC, jumlah_baris DESC;
 
 
 -- ----------------------------------------------------------------------------
--- 3.4A. EMAIL — Validitas Format Email, Dummy, Typo Domain, & Disposable
+-- 3.4A. EMAIL — Validitas Format Email, Dummy, Typo Domain, & Disposable (OPTIMIZED)
 -- ----------------------------------------------------------------------------
-WITH em_prep AS (
+WITH em_dist AS (
+    SELECT email, COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY email
+),
+em_step1 AS (
     SELECT
+        cnt,
+        email,
+        LOWER(LTRIM(RTRIM(TRANSLATE(email, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS e
+    FROM em_dist
+),
+em_step2 AS (
+    SELECT
+        cnt,
         email,
         e,
-        local_part,
-        domain_part,
-        CASE
-            WHEN CHARINDEX('.', domain_part) > 0
-            THEN REVERSE(LEFT(
-                    REVERSE(domain_part),
-                    CASE WHEN CHARINDEX('.', REVERSE(domain_part)) > 1
-                         THEN CHARINDEX('.', REVERSE(domain_part)) - 1
-                         ELSE 0 END
-                 ))
-            ELSE ''
-        END AS tld
-    FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT LOWER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(email, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS e
-    ) a
-    CROSS APPLY (
-        SELECT
-            LEFT(a.e, CASE WHEN CHARINDEX('@', a.e) > 1 THEN CHARINDEX('@', a.e) - 1 ELSE 0 END) AS local_part,
-            CASE WHEN CHARINDEX('@', a.e) > 0 THEN SUBSTRING(a.e, CHARINDEX('@', a.e) + 1, LEN(a.e)) ELSE '' END AS domain_part
-    ) b
+        LEFT(e, CASE WHEN CHARINDEX('@', e) > 1 THEN CHARINDEX('@', e) - 1 ELSE 0 END) AS local_part,
+        CASE WHEN CHARINDEX('@', e) > 0 THEN SUBSTRING(e, CHARINDEX('@', e) + 1, LEN(e)) ELSE '' END AS domain_part
+    FROM em_step1
 )
 SELECT
     status_email,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN email IS NULL                                                  THEN '01. NULL'
             WHEN e = ''                                                         THEN '02. BLANK / SPASI'
@@ -410,8 +405,9 @@ FROM (
                  OR domain_part LIKE '%.-%'
                  OR domain_part LIKE '%-.%'
                  OR domain_part IN ('co.id', 'or.id', 'ac.id', 'go.id', 'net.id', 'web.id', 'sch.id', 'biz.id', 'my.id', 'com.sg', 'co.uk')
-                 OR LEN(tld) < 2
-                 OR tld COLLATE Latin1_General_BIN2 LIKE '%[^a-z]%'             THEN '08. INVALID - FORMAT EMAIL TIDAK VALID'
+                 OR CHARINDEX('.', REVERSE(domain_part)) <= 2
+                 OR LEFT(REVERSE(domain_part), CASE WHEN CHARINDEX('.', REVERSE(domain_part)) > 1 THEN CHARINDEX('.', REVERSE(domain_part)) - 1 ELSE 0 END) COLLATE Latin1_General_BIN2 LIKE '%[^a-z]%'
+                                                                                THEN '08. INVALID - FORMAT EMAIL TIDAK VALID'
             WHEN domain_part IN (
                      'gamil.com', 'gmial.com', 'gmal.com', 'gmaill.com', 'gnail.com', 'gimail.com',
                      'gmail.con', 'gmail.co', 'gmail.cm', 'gmail.cmo', 'gmail.om', 'gmail.cim', 'gmail.id', 'gmail.co.id',
@@ -426,88 +422,85 @@ FROM (
                  )                                                              THEN '10. SUSPECT - DISPOSABLE / BURNER EMAIL'
             ELSE                                                                     '11. VALID - FORMAT EMAIL STANDAR'
         END AS status_email
-    FROM em_prep
+    FROM em_step2
 ) x
 GROUP BY status_email
 ORDER BY status_email;
 
 
--- 3.4B. EMAIL — Top 25 Domain Email (cek typo lain atau domain kantor)
+-- 3.4B. EMAIL — Top 25 Domain Email (hanya nama domain, bukan alamat email penuh)
 SELECT TOP 25
     SUBSTRING(e, CHARINDEX('@', e) + 1, LEN(e))                                 AS domain_email,
     COUNT(*)                                                                    AS jumlah_baris,
     COUNT(DISTINCT cif)                                                         AS jumlah_cif
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT LOWER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(email, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS e
+    SELECT LOWER(LTRIM(RTRIM(TRANSLATE(email, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS e
 ) a
 WHERE e IS NOT NULL AND CHARINDEX('@', e) > 1
 GROUP BY SUBSTRING(e, CHARINDEX('@', e) + 1, LEN(e))
 ORDER BY jumlah_cif DESC, jumlah_baris DESC;
 
 
--- 3.4C. EMAIL — Top 20 Alamat Email yang Dipakai di Banyak CIF (deteksi dummy/shared/admin/sales)
+-- 3.4C. [PII - SKIP JIKA KETAT] EMAIL — Top 20 Alamat Email di Banyak CIF
 SELECT TOP 20
-    LOWER(LTRIM(RTRIM(REPLACE(email, CHAR(160), ' '))))                         AS email_clean,
+    LOWER(LTRIM(RTRIM(email)))                                                  AS email_clean,
     COUNT(*)                                                                    AS jumlah_baris,
     COUNT(DISTINCT cif)                                                         AS jumlah_cif
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
-WHERE email IS NOT NULL AND LTRIM(RTRIM(REPLACE(email, CHAR(160), ' '))) <> ''
-GROUP BY LOWER(LTRIM(RTRIM(REPLACE(email, CHAR(160), ' '))))
+WHERE email IS NOT NULL AND LTRIM(RTRIM(email)) <> ''
+GROUP BY LOWER(LTRIM(RTRIM(email)))
 ORDER BY jumlah_cif DESC, jumlah_baris DESC;
 
 
 -- ----------------------------------------------------------------------------
--- 3.5A. KTP (NIK) — Validitas Format 16 Digit, 38 Provinsi Kemendagri, & Kalender
+-- 3.5A. KTP (NIK) — Validitas 16 Digit, 38 Provinsi Kemendagri, & Kalender (OPTIMIZED)
 -- ----------------------------------------------------------------------------
-WITH ktp_prep AS (
+WITH ktp_dist AS (
+    SELECT ktp, COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY ktp
+),
+ktp_step1 AS (
     SELECT
+        cnt,
+        ktp,
+        LTRIM(RTRIM(TRANSLATE(ktp, CHAR(9) + CHAR(10) + CHAR(13), '   ')))      AS ktp_trim,
+        REPLACE(TRANSLATE(ktp, CHAR(9) + CHAR(10) + CHAR(13) + '-.', '     '), ' ', '') AS ktp_s
+    FROM ktp_dist
+),
+ktp_step2 AS (
+    SELECT
+        cnt,
         ktp,
         ktp_trim,
-        ktp_stripped,
-        nik_dd,
-        CASE WHEN nik_dd > 40 THEN nik_dd - 40 ELSE nik_dd END                  AS nik_dd_actual,
-        nik_mm,
-        nik_yy
-    FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(ktp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) AS ktp_trim
-    ) a
-    CROSS APPLY (
-        SELECT REPLACE(REPLACE(REPLACE(a.ktp_trim, ' ', ''), '-', ''), '.', '') AS ktp_stripped
-    ) b
-    CROSS APPLY (
-        SELECT
-            CASE WHEN LEN(b.ktp_stripped) = 16 AND b.ktp_stripped NOT LIKE '%[^0-9]%'
-                 THEN TRY_CAST(SUBSTRING(b.ktp_stripped, 7, 2) AS INT) END      AS nik_dd,
-            CASE WHEN LEN(b.ktp_stripped) = 16 AND b.ktp_stripped NOT LIKE '%[^0-9]%'
-                 THEN TRY_CAST(SUBSTRING(b.ktp_stripped, 9, 2) AS INT) END      AS nik_mm,
-            CASE WHEN LEN(b.ktp_stripped) = 16 AND b.ktp_stripped NOT LIKE '%[^0-9]%'
-                 THEN TRY_CAST(SUBSTRING(b.ktp_stripped, 11, 2) AS INT) END     AS nik_yy
-    ) c
+        ktp_s,
+        CASE WHEN LEN(ktp_s) = 16 AND ktp_s NOT LIKE '%[^0-9]%' THEN TRY_CAST(SUBSTRING(ktp_s, 7, 2) AS INT) END  AS nik_dd,
+        CASE WHEN LEN(ktp_s) = 16 AND ktp_s NOT LIKE '%[^0-9]%' THEN TRY_CAST(SUBSTRING(ktp_s, 9, 2) AS INT) END  AS nik_mm,
+        CASE WHEN LEN(ktp_s) = 16 AND ktp_s NOT LIKE '%[^0-9]%' THEN TRY_CAST(SUBSTRING(ktp_s, 11, 2) AS INT) END AS nik_yy
+    FROM ktp_step1
 )
 SELECT
     status_ktp,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN ktp IS NULL                                                    THEN '01. NULL'
             WHEN ktp_trim = ''                                                  THEN '02. BLANK / SPASI'
-            WHEN ktp_stripped = ''                                              THEN '05. INVALID - DUMMY / PLACEHOLDER'
-            WHEN ktp_stripped NOT LIKE '%[^0]%'                                 THEN '03. INVALID - HANYA NOL (0 / 00000...)'
-            WHEN LEN(ktp_stripped) >= 2 AND REPLACE(ktp_stripped, LEFT(ktp_stripped, 1), '') = ''
-                                                                                THEN '04. INVALID - ANGKA BERULANG (1111.../9999...)'
+            WHEN ktp_s = ''                                                     THEN '05. INVALID - DUMMY / PLACEHOLDER'
+            WHEN ktp_s NOT LIKE '%[^0]%'                                        THEN '03. INVALID - HANYA NOL (0 / 00000...)'
+            WHEN LEN(ktp_s) >= 2 AND REPLACE(ktp_s, LEFT(ktp_s, 1), '') = ''    THEN '04. INVALID - ANGKA BERULANG (1111.../9999...)'
             WHEN UPPER(ktp_trim) IN ('-', '.', 'NA', 'N/A', 'NONE', 'NULL', 'TIDAK ADA', 'BELUM ADA', 'KOSONG', 'XXX', 'DUMMY', 'TEST')
-                 OR ktp_stripped IN ('1234567890123456', '0123456789012345', '9876543210987654')
+                 OR ktp_s IN ('1234567890123456', '0123456789012345', '9876543210987654')
                                                                                 THEN '05. INVALID - DUMMY / PLACEHOLDER'
-            WHEN UPPER(ktp_trim) LIKE '%[0-9]E+[0-9]%' OR UPPER(ktp_trim) LIKE '%[0-9]E-[0-9]%'
-                                                                                THEN '06. INVALID - NOTASI ILMIAH EXCEL (E+)'
-            WHEN ktp_stripped LIKE '%[^0-9]%'                                   THEN '07. INVALID - MENGANDUNG HURUF / SIMBOL LAIN'
-            WHEN LEN(ktp_stripped) < 16                                         THEN '08. INVALID - KURANG DARI 16 DIGIT'
-            WHEN LEN(ktp_stripped) > 16                                         THEN '09. INVALID - LEBIH DARI 16 DIGIT'
-            WHEN LEFT(ktp_stripped, 2) NOT IN (
+            WHEN ktp_trim LIKE '%[0-9][Ee][+-][0-9]%'                           THEN '06. INVALID - NOTASI ILMIAH EXCEL (E+)'
+            WHEN ktp_s LIKE '%[^0-9]%'                                          THEN '07. INVALID - MENGANDUNG HURUF / SIMBOL LAIN'
+            WHEN LEN(ktp_s) < 16                                                THEN '08. INVALID - KURANG DARI 16 DIGIT'
+            WHEN LEN(ktp_s) > 16                                                THEN '09. INVALID - LEBIH DARI 16 DIGIT'
+            WHEN LEFT(ktp_s, 2) NOT IN (
                      '11','12','13','14','15','16','17','18','19','21',
                      '31','32','33','34','35','36',
                      '51','52','53',
@@ -516,18 +509,18 @@ FROM (
                      '81','82',
                      '91','92','93','94','95','96'
                  )
-                 OR SUBSTRING(ktp_stripped, 3, 2) = '00'
-                 OR SUBSTRING(ktp_stripped, 5, 2) = '00'
+                 OR SUBSTRING(ktp_s, 3, 2) = '00'
+                 OR SUBSTRING(ktp_s, 5, 2) = '00'
                  OR NOT ((nik_dd BETWEEN 1 AND 31) OR (nik_dd BETWEEN 41 AND 71))
                  OR NOT (nik_mm BETWEEN 1 AND 12)
-                 OR (nik_mm IN (4, 6, 9, 11) AND nik_dd_actual > 30)
-                 OR (nik_mm = 2 AND nik_dd_actual > 29)
-                 OR (nik_mm = 2 AND nik_dd_actual = 29 AND (nik_yy % 4) <> 0)
-                 OR RIGHT(ktp_stripped, 4) = '0000'                             THEN '10. SUSPECT - 16 DIGIT TAPI STRUKTUR NIK TIDAK VALID (provinsi/kalender/seq 0000)'
-            WHEN ktp_trim <> ktp_stripped                                       THEN '11. PERLU CLEANUP - 16 DIGIT VALID TAPI ADA SPASI/TITIK/STRIP'
+                 OR (nik_mm IN (4, 6, 9, 11) AND (CASE WHEN nik_dd > 40 THEN nik_dd - 40 ELSE nik_dd END) > 30)
+                 OR (nik_mm = 2 AND (CASE WHEN nik_dd > 40 THEN nik_dd - 40 ELSE nik_dd END) > 29)
+                 OR (nik_mm = 2 AND (CASE WHEN nik_dd > 40 THEN nik_dd - 40 ELSE nik_dd END) = 29 AND (nik_yy % 4) <> 0)
+                 OR RIGHT(ktp_s, 4) = '0000'                                    THEN '10. SUSPECT - 16 DIGIT TAPI STRUKTUR NIK TIDAK VALID (provinsi/kalender/seq 0000)'
+            WHEN ktp_trim <> ktp_s                                              THEN '11. PERLU CLEANUP - 16 DIGIT VALID TAPI ADA SPASI/TITIK/STRIP'
             ELSE                                                                     '12. VALID - 16 DIGIT NUMERIC & STRUKTUR NIK WAJAR'
         END AS status_ktp
-    FROM ktp_prep
+    FROM ktp_step2
 ) x
 GROUP BY status_ktp
 ORDER BY status_ktp;
@@ -537,20 +530,18 @@ ORDER BY status_ktp;
 WITH nik_valid AS (
     SELECT
         birthdate,
-        UPPER(LTRIM(RTRIM(REPLACE(sex, CHAR(160), ' '))))                       AS sex_clean,
-        TRY_CAST(SUBSTRING(ktp_stripped, 7, 2) AS INT)                          AS nik_dd_raw,
-        TRY_CAST(SUBSTRING(ktp_stripped, 9, 2) AS INT)                          AS nik_mm,
-        TRY_CAST(SUBSTRING(ktp_stripped, 11, 2) AS INT)                         AS nik_yy
+        UPPER(LTRIM(RTRIM(sex)))                                                AS sex_clean,
+        TRY_CAST(SUBSTRING(ktp_s, 7, 2) AS INT)                                 AS nik_dd_raw,
+        TRY_CAST(SUBSTRING(ktp_s, 9, 2) AS INT)                                 AS nik_mm,
+        TRY_CAST(SUBSTRING(ktp_s, 11, 2) AS INT)                                AS nik_yy
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
-        SELECT REPLACE(REPLACE(REPLACE(
-            LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(ktp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))),
-            ' ', ''), '-', ''), '.', '') AS ktp_stripped
+        SELECT REPLACE(TRANSLATE(ktp, CHAR(9) + CHAR(10) + CHAR(13) + '-.', '     '), ' ', '') AS ktp_s
     ) a
     WHERE ktp IS NOT NULL
-      AND LEN(ktp_stripped) = 16
-      AND ktp_stripped NOT LIKE '%[^0-9]%'
-      AND REPLACE(ktp_stripped, LEFT(ktp_stripped, 1), '') <> ''
+      AND LEN(ktp_s) = 16
+      AND ktp_s NOT LIKE '%[^0-9]%'
+      AND REPLACE(ktp_s, LEFT(ktp_s, 1), '') <> ''
 )
 SELECT
     status_crosscheck_nik,
@@ -581,49 +572,47 @@ ORDER BY status_crosscheck_nik;
 
 
 -- ----------------------------------------------------------------------------
--- 3.6. NPWP — Validitas NPWP (Format Lama 15 Digit + Cek 00000, WP Badan, KPP 000)
+-- 3.6. NPWP — Validitas NPWP (15 Digit Lama + Cek 00000, WP Badan, KPP 000) (OPTIMIZED)
 -- ----------------------------------------------------------------------------
-WITH npwp_prep AS (
-    SELECT
-        npwp,
-        npwp_trim,
-        npwp_stripped
+WITH npwp_dist AS (
+    SELECT npwp, COUNT(*) AS cnt
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(npwp, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' '))) AS npwp_trim
-    ) a
-    CROSS APPLY (
-        SELECT REPLACE(REPLACE(REPLACE(a.npwp_trim, '.', ''), '-', ''), ' ', '') AS npwp_stripped
-    ) b
+    GROUP BY npwp
+),
+npwp_prep AS (
+    SELECT
+        cnt,
+        npwp,
+        LTRIM(RTRIM(TRANSLATE(npwp, CHAR(9) + CHAR(10) + CHAR(13), '   ')))     AS npwp_trim,
+        REPLACE(TRANSLATE(npwp, CHAR(9) + CHAR(10) + CHAR(13) + '-.', '     '), ' ', '') AS npwp_s
+    FROM npwp_dist
 )
 SELECT
     status_npwp,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN npwp IS NULL                                                   THEN '01. NULL'
             WHEN npwp_trim = ''                                                 THEN '02. BLANK / SPASI'
-            WHEN npwp_stripped = ''                                             THEN '05. INVALID - DUMMY / PLACEHOLDER'
-            WHEN npwp_stripped NOT LIKE '%[^0]%'                                THEN '03. INVALID - HANYA NOL (00000 / 00.000.000.0-000.000)'
-            WHEN LEN(npwp_stripped) >= 2 AND REPLACE(npwp_stripped, LEFT(npwp_stripped, 1), '') = ''
-                                                                                THEN '04. INVALID - ANGKA BERULANG (1111.../9999...)'
+            WHEN npwp_s = ''                                                    THEN '05. INVALID - DUMMY / PLACEHOLDER'
+            WHEN npwp_s NOT LIKE '%[^0]%'                                       THEN '03. INVALID - HANYA NOL (00000 / 00.000.000.0-000.000)'
+            WHEN LEN(npwp_s) >= 2 AND REPLACE(npwp_s, LEFT(npwp_s, 1), '') = '' THEN '04. INVALID - ANGKA BERULANG (1111.../9999...)'
             WHEN UPPER(npwp_trim) IN ('-', '.', 'NA', 'N/A', 'NONE', 'NULL', 'TIDAK ADA', 'BELUM ADA', 'NO NPWP', 'TIDAK PUNYA', 'KOSONG', 'XXX', 'DUMMY')
-                 OR npwp_stripped IN ('123456789012345', '012345678901234', '987654321098765', '1234567890123456')
+                 OR npwp_s IN ('123456789012345', '012345678901234', '987654321098765', '1234567890123456')
                                                                                 THEN '05. INVALID - DUMMY / PLACEHOLDER'
-            WHEN UPPER(npwp_trim) LIKE '%[0-9]E+[0-9]%' OR UPPER(npwp_trim) LIKE '%[0-9]E-[0-9]%'
-                                                                                THEN '06. INVALID - NOTASI ILMIAH EXCEL (E+)'
-            WHEN npwp_stripped LIKE '%[^0-9]%'                                  THEN '07. INVALID - MENGANDUNG HURUF / SIMBOL LAIN'
-            WHEN LEN(npwp_stripped) = 15
-                 AND (LEFT(npwp_stripped, 2) = '00'
-                      OR SUBSTRING(npwp_stripped, 3, 6) = '000000'
-                      OR SUBSTRING(npwp_stripped, 10, 3) = '000')               THEN '08. SUSPECT - 15 DIGIT STRUKTUR DUMMY (awal 00 / reg 000000 / KPP 000)'
-            WHEN LEN(npwp_stripped) = 15 AND LEFT(npwp_stripped, 2) IN ('01', '02', '03')
-                                                                                THEN '09. SUSPECT - 15 DIGIT PREFIX WP BADAN (01/02/03) DI DATA INDIVIDU'
-            WHEN LEN(npwp_stripped) = 15 AND npwp_trim = npwp_stripped          THEN '10. VALID - 15 DIGIT (FORMAT LAMA - POLOS)'
-            WHEN LEN(npwp_stripped) = 15 AND npwp_trim <> npwp_stripped         THEN '11. VALID - 15 DIGIT (FORMAT LAMA - DENGAN TITIK/STRIP)'
-            WHEN LEN(npwp_stripped) = 16                                        THEN '12. INFO - 16 DIGIT NUMERIC (FORMAT BARU / NIK)'
+            WHEN npwp_trim LIKE '%[0-9][Ee][+-][0-9]%'                          THEN '06. INVALID - NOTASI ILMIAH EXCEL (E+)'
+            WHEN npwp_s LIKE '%[^0-9]%'                                         THEN '07. INVALID - MENGANDUNG HURUF / SIMBOL LAIN'
+            WHEN LEN(npwp_s) = 15
+                 AND (LEFT(npwp_s, 2) = '00'
+                      OR SUBSTRING(npwp_s, 3, 6) = '000000'
+                      OR SUBSTRING(npwp_s, 10, 3) = '000')                      THEN '08. SUSPECT - 15 DIGIT STRUKTUR DUMMY (awal 00 / reg 000000 / KPP 000)'
+            WHEN LEN(npwp_s) = 15 AND LEFT(npwp_s, 2) IN ('01', '02', '03')     THEN '09. SUSPECT - 15 DIGIT PREFIX WP BADAN (01/02/03) DI DATA INDIVIDU'
+            WHEN LEN(npwp_s) = 15 AND npwp_trim = npwp_s                        THEN '10. VALID - 15 DIGIT (FORMAT LAMA - POLOS)'
+            WHEN LEN(npwp_s) = 15 AND npwp_trim <> npwp_s                       THEN '11. VALID - 15 DIGIT (FORMAT LAMA - DENGAN TITIK/STRIP)'
+            WHEN LEN(npwp_s) = 16                                               THEN '12. INFO - 16 DIGIT NUMERIC (FORMAT BARU / NIK)'
             ELSE                                                                     '13. INVALID - PANJANG BUKAN 15/16 DIGIT'
         END AS status_npwp
     FROM npwp_prep
@@ -633,27 +622,38 @@ ORDER BY status_npwp;
 
 
 -- ----------------------------------------------------------------------------
--- 3.7A. SID — Validitas SID KSEI Individu (15 Karakter: IDD/IDF + DDMM + 8 digit)
+-- 3.7A. SID — Validitas SID KSEI Individu (IDD/IDF + DDMM + 8 digit) (OPTIMIZED)
 -- ----------------------------------------------------------------------------
-WITH sid_prep AS (
+WITH sid_dist AS (
+    SELECT sid, COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    GROUP BY sid
+),
+sid_step1 AS (
     SELECT
+        cnt,
+        sid,
+        UPPER(LTRIM(RTRIM(TRANSLATE(sid, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS sid_clean
+    FROM sid_dist
+),
+sid_step2 AS (
+    SELECT
+        cnt,
         sid,
         sid_clean,
         CASE WHEN LEN(sid_clean) = 15 AND sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
              THEN TRY_CAST(SUBSTRING(sid_clean, 4, 2) AS INT) END               AS sid_dd,
         CASE WHEN LEN(sid_clean) = 15 AND sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
              THEN TRY_CAST(SUBSTRING(sid_clean, 6, 2) AS INT) END               AS sid_mm
-    FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(sid, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS sid_clean
-    ) a
+    FROM sid_step1
 )
 SELECT
     status_sid,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN sid IS NULL                                                    THEN '01. NULL'
             WHEN sid_clean = ''                                                 THEN '02. BLANK / SPASI'
@@ -664,25 +664,19 @@ FROM (
                                                                                 THEN '05. INVALID - DUMMY / PLACEHOLDER'
             WHEN sid_clean LIKE '%[^A-Z0-9]%'                                   THEN '06. INVALID - MENGANDUNG SPASI / SIMBOL'
             WHEN LEN(sid_clean) <> 15                                           THEN '07. INVALID - PANJANG BUKAN 15 KARAKTER'
-            WHEN sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                 AND REPLACE(SUBSTRING(sid_clean, 4, 12), SUBSTRING(sid_clean, 4, 1), '') = ''
+            WHEN sid_dd IS NULL                                                 THEN '13. PERLU CEK - 15 KARAKTER ALFANUMERIK (POLA LAIN)'
+            WHEN REPLACE(SUBSTRING(sid_clean, 4, 12), SUBSTRING(sid_clean, 4, 1), '') = ''
                                                                                 THEN '08. INVALID - PREFIX + ANGKA BERULANG/NOL (mis. IDD000000000000)'
-            WHEN sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                 AND LEFT(sid_clean, 2) IN ('CP', 'MF', 'IB', 'IF', 'SC', 'IS', 'PF', 'FD', 'OT')
+            WHEN LEFT(sid_clean, 2) IN ('CP', 'MF', 'IB', 'IF', 'SC', 'IS', 'PF', 'FD', 'OT')
                  AND SUBSTRING(sid_clean, 3, 1) IN ('D', 'F')                   THEN '09. SUSPECT - PREFIX SID NON-INDIVIDU (CP/MF/IB/IF/SC/dll)'
-            WHEN sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                 AND LEFT(sid_clean, 3) NOT IN ('IDD', 'IDF')                   THEN '10. INVALID - PREFIX SID TIDAK DIKENAL (BUKAN IDD/IDF)'
-            WHEN sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                 AND LEFT(sid_clean, 3) IN ('IDD', 'IDF')
-                 AND (NOT (sid_dd BETWEEN 1 AND 31)
-                      OR NOT (sid_mm BETWEEN 1 AND 12)
-                      OR (sid_mm IN (4, 6, 9, 11) AND sid_dd > 30)
-                      OR (sid_mm = 2 AND sid_dd > 29))                          THEN '11. SUSPECT - IDD/IDF TAPI DDMM POSISI 4-7 TIDAK VALID'
-            WHEN sid_clean LIKE '[A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-                 AND LEFT(sid_clean, 3) IN ('IDD', 'IDF')                       THEN '12. VALID - SID KSEI INDIVIDU (IDD/IDF + DDMM + 8 DIGIT)'
-            ELSE                                                                     '13. PERLU CEK - 15 KARAKTER ALFANUMERIK (POLA LAIN)'
+            WHEN LEFT(sid_clean, 3) NOT IN ('IDD', 'IDF')                       THEN '10. INVALID - PREFIX SID TIDAK DIKENAL (BUKAN IDD/IDF)'
+            WHEN NOT (sid_dd BETWEEN 1 AND 31)
+                 OR NOT (sid_mm BETWEEN 1 AND 12)
+                 OR (sid_mm IN (4, 6, 9, 11) AND sid_dd > 30)
+                 OR (sid_mm = 2 AND sid_dd > 29)                                THEN '11. SUSPECT - IDD/IDF TAPI DDMM POSISI 4-7 TIDAK VALID'
+            ELSE                                                                     '12. VALID - SID KSEI INDIVIDU (IDD/IDF + DDMM + 8 DIGIT)'
         END AS status_sid
-    FROM sid_prep
+    FROM sid_step2
 ) x
 GROUP BY status_sid
 ORDER BY status_sid;
@@ -696,7 +690,7 @@ SELECT TOP 20
     COUNT(DISTINCT cif)                                                         AS jumlah_cif
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(sid, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS sid_clean
+    SELECT UPPER(LTRIM(RTRIM(TRANSLATE(sid, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS sid_clean
 ) a
 WHERE sid_clean IS NOT NULL AND sid_clean <> ''
 GROUP BY LEFT(sid_clean, 3), LEN(sid_clean)
@@ -711,7 +705,7 @@ WITH sid_valid AS (
         TRY_CAST(SUBSTRING(sid_clean, 6, 2) AS INT)                             AS sid_mm
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
-        SELECT UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(sid, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS sid_clean
+        SELECT UPPER(LTRIM(RTRIM(TRANSLATE(sid, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS sid_clean
     ) a
     WHERE sid IS NOT NULL
       AND LEN(sid_clean) = 15
@@ -737,24 +731,27 @@ ORDER BY status_crosscheck_sid;
 
 
 -- ----------------------------------------------------------------------------
--- 3.8A. NAME — Validitas Nama Nasabah Individu (deteksi dummy, korporasi, simbol)
+-- 3.8A. NAME — Validitas Nama Nasabah Individu (OPTIMIZED)
 -- ----------------------------------------------------------------------------
-WITH nm_prep AS (
-    SELECT
-        name,
-        nm_clean,
-        ' ' + nm_clean + ' ' AS nm_pad
+WITH nm_dist AS (
+    SELECT name, COUNT(*) AS cnt
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
-    CROSS APPLY (
-        SELECT UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(name, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS nm_clean
-    ) a
+    GROUP BY name
+),
+nm_prep AS (
+    SELECT
+        cnt,
+        name,
+        UPPER(LTRIM(RTRIM(TRANSLATE(name, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS nm_clean
+    FROM nm_dist
 )
 SELECT
     status_name,
-    COUNT(*)                                                                    AS jumlah_baris,
-    CAST(100.0 * COUNT(*) / NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
+    SUM(cnt)                                                                    AS jumlah_baris,
+    CAST(100.0 * SUM(cnt) / NULLIF(SUM(SUM(cnt)) OVER (), 0) AS DECIMAL(6, 2))  AS pct_total
 FROM (
     SELECT
+        cnt,
         CASE
             WHEN name IS NULL                                                   THEN '01. NULL'
             WHEN nm_clean = ''                                                  THEN '02. BLANK / SPASI'
@@ -770,19 +767,19 @@ FROM (
                  OR (LEN(nm_clean) >= 2 AND REPLACE(nm_clean, LEFT(nm_clean, 1), '') = '')
                                                                                 THEN '04. INVALID - DUMMY / PLACEHOLDER / KEYBOARD MASH'
             WHEN LEN(nm_clean) <= 2                                             THEN '05. SUSPECT - TERLALU PENDEK (1-2 KARAKTER)'
-            WHEN nm_pad LIKE '% PT %' OR nm_pad LIKE '% PT.%' OR nm_pad LIKE '%,PT %' OR nm_pad LIKE '% PT,%'
-                 OR nm_pad LIKE '% CV %' OR nm_pad LIKE '% CV.%'
-                 OR nm_pad LIKE '% UD %' OR nm_pad LIKE '% UD.%'
-                 OR nm_pad LIKE '% PD %' OR nm_pad LIKE '% PD.%'
-                 OR nm_pad LIKE '% TBK %' OR nm_pad LIKE '% TBK.%'
-                 OR nm_pad LIKE '% FIRMA %' OR nm_pad LIKE '% PERUM %' OR nm_pad LIKE '% PERUSDA %'
-                 OR nm_pad LIKE '% YAYASAN %' OR nm_pad LIKE '% KOPERASI %'
-                 OR nm_pad LIKE '% PERSERO %' OR nm_pad LIKE '% BANK %'
-                 OR nm_pad LIKE '% PEMKAB %' OR nm_pad LIKE '% PEMKOT %' OR nm_pad LIKE '% PEMPROV %'
-                 OR nm_pad LIKE '% DINAS %' OR nm_pad LIKE '% RUMAH SAKIT %' OR nm_pad LIKE '% UNIVERSITAS %'
-                 OR nm_pad LIKE '% DANA PENSIUN %' OR nm_pad LIKE '% REKSA DANA %'
-                 OR nm_pad LIKE '% LTD %' OR nm_pad LIKE '% PTE %' OR nm_pad LIKE '% CORP %'
-                 OR nm_pad LIKE '% LLC %' OR nm_pad LIKE '% INC %' OR nm_pad LIKE '% GMBH %'
+            WHEN (' ' + nm_clean + ' ') LIKE '% PT %' OR (' ' + nm_clean + ' ') LIKE '% PT.%' OR (' ' + nm_clean + ' ') LIKE '%,PT %' OR (' ' + nm_clean + ' ') LIKE '% PT,%'
+                 OR (' ' + nm_clean + ' ') LIKE '% CV %' OR (' ' + nm_clean + ' ') LIKE '% CV.%'
+                 OR (' ' + nm_clean + ' ') LIKE '% UD %' OR (' ' + nm_clean + ' ') LIKE '% UD.%'
+                 OR (' ' + nm_clean + ' ') LIKE '% PD %' OR (' ' + nm_clean + ' ') LIKE '% PD.%'
+                 OR (' ' + nm_clean + ' ') LIKE '% TBK %' OR (' ' + nm_clean + ' ') LIKE '% TBK.%'
+                 OR (' ' + nm_clean + ' ') LIKE '% FIRMA %' OR (' ' + nm_clean + ' ') LIKE '% PERUM %' OR (' ' + nm_clean + ' ') LIKE '% PERUSDA %'
+                 OR (' ' + nm_clean + ' ') LIKE '% YAYASAN %' OR (' ' + nm_clean + ' ') LIKE '% KOPERASI %'
+                 OR (' ' + nm_clean + ' ') LIKE '% PERSERO %' OR (' ' + nm_clean + ' ') LIKE '% BANK %'
+                 OR (' ' + nm_clean + ' ') LIKE '% PEMKAB %' OR (' ' + nm_clean + ' ') LIKE '% PEMKOT %' OR (' ' + nm_clean + ' ') LIKE '% PEMPROV %'
+                 OR (' ' + nm_clean + ' ') LIKE '% DINAS %' OR (' ' + nm_clean + ' ') LIKE '% RUMAH SAKIT %' OR (' ' + nm_clean + ' ') LIKE '% UNIVERSITAS %'
+                 OR (' ' + nm_clean + ' ') LIKE '% DANA PENSIUN %' OR (' ' + nm_clean + ' ') LIKE '% REKSA DANA %'
+                 OR (' ' + nm_clean + ' ') LIKE '% LTD %' OR (' ' + nm_clean + ' ') LIKE '% PTE %' OR (' ' + nm_clean + ' ') LIKE '% CORP %'
+                 OR (' ' + nm_clean + ' ') LIKE '% LLC %' OR (' ' + nm_clean + ' ') LIKE '% INC %' OR (' ' + nm_clean + ' ') LIKE '% GMBH %'
                                                                                 THEN '06. SUSPECT - TERINDIKASI KORPORASI / INSTANSI'
             WHEN nm_clean LIKE '%[0-9]%'                                        THEN '07. SUSPECT - MENGANDUNG ANGKA'
             WHEN nm_clean COLLATE Latin1_General_BIN2 LIKE '%[^A-Z0-9 .,''()/-]%'
@@ -796,13 +793,13 @@ ORDER BY status_name;
 
 
 -- ----------------------------------------------------------------------------
--- 3.8B. MOTHER_NAME — Validitas Nama Ibu Kandung
+-- 3.8B. MOTHER_NAME — Validitas Nama Ibu Kandung (OPTIMIZED)
 -- ----------------------------------------------------------------------------
 WITH mn_prep AS (
     SELECT
         mother_name,
-        UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(name, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS nm_clean,
-        UPPER(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(REPLACE(mother_name, CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), CHAR(160), ' ')))) AS mn_clean
+        UPPER(LTRIM(RTRIM(TRANSLATE(name, CHAR(9) + CHAR(10) + CHAR(13), '   '))))        AS nm_clean,
+        UPPER(LTRIM(RTRIM(TRANSLATE(mother_name, CHAR(9) + CHAR(10) + CHAR(13), '   ')))) AS mn_clean
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
 )
 SELECT
@@ -838,20 +835,19 @@ GROUP BY status_mother_name
 ORDER BY status_mother_name;
 
 
--- 3.8C. MOTHER_NAME — Top 20 Nilai Paling Sering Muncul (deteksi nilai default/dummy)
+-- 3.8C. [PII - SKIP JIKA KETAT] MOTHER_NAME — Top 20 Nilai Paling Sering Muncul
 SELECT TOP 20
-    UPPER(LTRIM(RTRIM(REPLACE(mother_name, CHAR(160), ' '))))                   AS mother_name_clean,
+    UPPER(LTRIM(RTRIM(mother_name)))                                            AS mother_name_clean,
     COUNT(*)                                                                    AS jumlah_baris,
     COUNT(DISTINCT cif)                                                         AS jumlah_cif
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
-WHERE mother_name IS NOT NULL AND LTRIM(RTRIM(REPLACE(mother_name, CHAR(160), ' '))) <> ''
-GROUP BY UPPER(LTRIM(RTRIM(REPLACE(mother_name, CHAR(160), ' '))))
+WHERE mother_name IS NOT NULL AND LTRIM(RTRIM(mother_name)) <> ''
+GROUP BY UPPER(LTRIM(RTRIM(mother_name)))
 ORDER BY jumlah_cif DESC, jumlah_baris DESC;
 
 
 /* ============================================================================
-   BAGIAN 4: POTENSI DUPLIKAT ANTAR-CIF (KESIAPAN DEDUP)
-   Menghitung berapa banyak identifier VALID yang dipakai oleh >1 CIF berbeda.
+   BAGIAN 4: POTENSI DUPLIKAT ANTAR-CIF (KESIAPAN DEDUP - 100% AGREGAT)
    ============================================================================ */
 
 -- 4A. Shared KTP (16 digit valid) antar CIF berbeda
@@ -865,8 +861,8 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(ktp, CHAR(160), ' '))), ' ', ''), '-', ''), '.', '') AS ktp_clean
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            REPLACE(TRANSLATE(ktp, ' -.', '   '), ' ', '') AS ktp_clean
     ) a
     WHERE cif_clean IS NOT NULL AND cif_clean <> ''
       AND LEN(ktp_clean) = 16 AND ktp_clean NOT LIKE '%[^0-9]%'
@@ -890,8 +886,8 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            UPPER(LTRIM(RTRIM(REPLACE(sid, CHAR(160), ' ')))) AS sid_clean
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            UPPER(LTRIM(RTRIM(sid))) AS sid_clean
     ) a
     WHERE cif_clean IS NOT NULL AND cif_clean <> ''
       AND LEN(sid_clean) = 15
@@ -915,8 +911,8 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(npwp, CHAR(160), ' '))), '.', ''), '-', ''), ' ', '') AS npwp_clean
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            REPLACE(TRANSLATE(npwp, ' -.', '   '), ' ', '') AS npwp_clean
     ) a
     WHERE cif_clean IS NOT NULL AND cif_clean <> ''
       AND LEN(npwp_clean) IN (15, 16) AND npwp_clean NOT LIKE '%[^0-9]%'
@@ -941,13 +937,13 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') AS hp_s
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            REPLACE(TRANSLATE(hp, ' -().', '     '), ' ', '') AS hp_s
     ) a
     CROSS APPLY (
         SELECT
             CASE
-                WHEN a.hp_s LIKE '+628%' THEN '0' + SUBSTRING(REPLACE(a.hp_s, '+', ''), 3, 50)
+                WHEN a.hp_s LIKE '+628%' THEN '0' + SUBSTRING(a.hp_s, 4, 50)
                 WHEN a.hp_s LIKE '628%'  THEN '0' + SUBSTRING(a.hp_s, 3, 50)
                 WHEN a.hp_s LIKE '08%'   THEN a.hp_s
                 ELSE ''
@@ -978,8 +974,8 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            LOWER(LTRIM(RTRIM(REPLACE(email, CHAR(160), ' ')))) AS em_clean
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            LOWER(LTRIM(RTRIM(email))) AS em_clean
     ) a
     WHERE cif_clean IS NOT NULL AND cif_clean <> ''
       AND em_clean LIKE '%_@%_.__%'
@@ -1006,8 +1002,8 @@ FROM (
     FROM dbo.NAMA_TABEL WITH (NOLOCK)
     CROSS APPLY (
         SELECT
-            LTRIM(RTRIM(REPLACE(cif, CHAR(160), ' '))) AS cif_clean,
-            UPPER(LTRIM(RTRIM(REPLACE(name, CHAR(160), ' ')))) AS nm_clean
+            LTRIM(RTRIM(cif)) AS cif_clean,
+            UPPER(LTRIM(RTRIM(name))) AS nm_clean
     ) a
     WHERE cif_clean IS NOT NULL AND cif_clean <> ''
       AND nm_clean IS NOT NULL AND LEN(nm_clean) > 2
@@ -1018,33 +1014,39 @@ FROM (
 
 
 /* ============================================================================
-   BAGIAN 5: SAMPEL NILAI BERMASALAH (JALANKAN SELEKTIF UNTUK INSPEKSI)
+   BAGIAN 5: [PII - SKIP JIKA KETAT] SAMPEL NILAI BERMASALAH (TOP 30)
    ============================================================================ */
 
--- 5A. Sampel HP Bermasalah (Top 30 nilai unik bermasalah terbanyak)
+-- 5A. Sampel HP Bermasalah
+WITH hp_dist AS (
+    SELECT hp, COUNT(*) AS cnt
+    FROM dbo.NAMA_TABEL WITH (NOLOCK)
+    WHERE hp IS NOT NULL AND LTRIM(RTRIM(hp)) <> ''
+    GROUP BY hp
+),
+hp_prep AS (
+    SELECT
+        hp,
+        cnt,
+        REPLACE(TRANSLATE(hp, CHAR(9) + CHAR(10) + CHAR(13) + '-().', '       '), ' ', '') AS hp_s
+    FROM hp_dist
+)
 SELECT TOP 30
     hp                                                                          AS sample_hp_invalid,
-    COUNT(*)                                                                    AS jumlah_baris
-FROM dbo.NAMA_TABEL WITH (NOLOCK)
-CROSS APPLY (
-    SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') AS hp_s
-) a
-CROSS APPLY (
-    SELECT REPLACE(a.hp_s, '+', '') AS hp_d
-) b
+    cnt                                                                         AS jumlah_baris
+FROM hp_prep
 CROSS APPLY (
     SELECT CASE
-        WHEN a.hp_s LIKE '+628%' THEN '0' + SUBSTRING(b.hp_d, 3, 50)
-        WHEN a.hp_s LIKE '628%'  THEN '0' + SUBSTRING(b.hp_d, 3, 50)
-        WHEN a.hp_s LIKE '08%'   THEN b.hp_d
+        WHEN hp_s LIKE '+628%' THEN '0' + SUBSTRING(hp_s, 4, 50)
+        WHEN hp_s LIKE '628%'  THEN '0' + SUBSTRING(hp_s, 3, 50)
+        WHEN hp_s LIKE '08%'   THEN hp_s
         ELSE ''
     END AS hp_norm
 ) c
-WHERE hp IS NOT NULL AND LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))) <> ''
-  AND NOT (
+WHERE NOT (
       c.hp_norm <> ''
-      AND b.hp_d NOT LIKE '%[^0-9]%'
-      AND CHARINDEX('+', a.hp_s, 2) = 0
+      AND c.hp_norm NOT LIKE '%[^0-9]%'
+      AND CHARINDEX('+', hp_s, 2) = 0
       AND LEN(c.hp_norm) BETWEEN 10 AND 14
       AND LEFT(c.hp_norm, 3) IN ('081', '082', '083', '085', '087', '088', '089')
       AND SUBSTRING(c.hp_norm, 4, 1) <> '0'
@@ -1052,17 +1054,16 @@ WHERE hp IS NOT NULL AND LTRIM(RTRIM(REPLACE(hp, CHAR(160), ' '))) <> ''
       AND REPLACE(SUBSTRING(c.hp_norm, 3, 50), SUBSTRING(c.hp_norm, 3, 2), '') <> ''
       AND c.hp_norm NOT IN ('0812345678', '08123456789', '081234567890', '081234567891', '081234567899', '080123456789', '08987654321', '089876543210')
   )
-GROUP BY hp
-ORDER BY jumlah_baris DESC;
+ORDER BY cnt DESC;
 
 
--- 5B. Sampel EMAIL Bermasalah (Top 30 nilai unik bermasalah terbanyak)
+-- 5B. Sampel EMAIL Bermasalah
 SELECT TOP 30
     email                                                                       AS sample_email_invalid,
     COUNT(*)                                                                    AS jumlah_baris
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT LOWER(LTRIM(RTRIM(REPLACE(email, CHAR(160), ' ')))) AS e
+    SELECT LOWER(LTRIM(RTRIM(email))) AS e
 ) a
 WHERE email IS NOT NULL AND a.e <> ''
   AND (
@@ -1079,15 +1080,15 @@ GROUP BY email
 ORDER BY jumlah_baris DESC;
 
 
--- 5C. Sampel NPWP Bermasalah / All-Zero / WP Badan (Top 30 nilai unik terbanyak)
+-- 5C. Sampel NPWP Bermasalah / All-Zero / WP Badan
 SELECT TOP 30
     npwp                                                                        AS sample_npwp_invalid,
     COUNT(*)                                                                    AS jumlah_baris
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(npwp, CHAR(160), ' '))), '.', ''), '-', ''), ' ', '') AS n_s
+    SELECT REPLACE(TRANSLATE(npwp, ' -.', '   '), ' ', '') AS n_s
 ) a
-WHERE npwp IS NOT NULL AND LTRIM(RTRIM(REPLACE(npwp, CHAR(160), ' '))) <> ''
+WHERE npwp IS NOT NULL AND LTRIM(RTRIM(npwp)) <> ''
   AND (
       a.n_s = ''
       OR a.n_s NOT LIKE '%[^0]%'
@@ -1103,15 +1104,15 @@ GROUP BY npwp
 ORDER BY jumlah_baris DESC;
 
 
--- 5D. Sampel KTP Bermasalah (Top 30 nilai unik bermasalah terbanyak)
+-- 5D. Sampel KTP Bermasalah
 SELECT TOP 30
     ktp                                                                         AS sample_ktp_invalid,
     COUNT(*)                                                                    AS jumlah_baris
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(REPLACE(ktp, CHAR(160), ' '))), ' ', ''), '-', ''), '.', '') AS k_s
+    SELECT REPLACE(TRANSLATE(ktp, ' -.', '   '), ' ', '') AS k_s
 ) a
-WHERE ktp IS NOT NULL AND LTRIM(RTRIM(REPLACE(ktp, CHAR(160), ' '))) <> ''
+WHERE ktp IS NOT NULL AND LTRIM(RTRIM(ktp)) <> ''
   AND (
       a.k_s = ''
       OR LEN(a.k_s) <> 16
@@ -1130,13 +1131,13 @@ GROUP BY ktp
 ORDER BY jumlah_baris DESC;
 
 
--- 5E. Sampel SID Bermasalah / Non-Individu (Top 30 nilai unik terbanyak)
+-- 5E. Sampel SID Bermasalah / Non-Individu
 SELECT TOP 30
     sid                                                                         AS sample_sid_invalid,
     COUNT(*)                                                                    AS jumlah_baris
 FROM dbo.NAMA_TABEL WITH (NOLOCK)
 CROSS APPLY (
-    SELECT UPPER(LTRIM(RTRIM(REPLACE(sid, CHAR(160), ' ')))) AS s_c
+    SELECT UPPER(LTRIM(RTRIM(sid))) AS s_c
 ) a
 WHERE sid IS NOT NULL AND a.s_c <> ''
   AND NOT (
