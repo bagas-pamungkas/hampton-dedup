@@ -390,7 +390,7 @@ FROM (
                                                                                 THEN '04. INVALID - KARAKTER BERULANG (---- / xxxx)'
             WHEN e IN ('-', '.', 'na', 'n/a', 'none', 'null', 'tidak ada', 'tidakada', 'noemail', 'no email', 'belum ada', 'belumada', 'kosong', 'xxx', 'test', 'dummy')
                  OR local_part IN ('noemail', 'no_email', 'no-email', 'nomail', 'no_mail', 'tanpaemail', 'none', 'null', 'na', 'tidakada', 'tidak_ada', 'tidak-ada', 'belumada', 'belum_ada', 'belum-ada', 'kosong', 'test', 'testing', 'dummy', 'xxx', 'xxxx', '0000', '00000', 'abc', 'abcd', 'asdf', 'qwerty', '123', '1234', '12345', '123456', 'anonim')
-                 OR domain_part IN ('test.com', 'dummy.com', 'example.com', 'email.com', 'mail.com', 'noemail.com', 'none.com', 'na.com', 'xxx.com', 'a.com', 'b.c', 'abc.com', 'xyz.com')
+                 OR domain_part IN ('test.com', 'dummy.com', 'example.com', 'noemail.com', 'none.com', 'na.com', 'xxx.com', 'a.com', 'b.c', 'abc.com', 'xyz.com')
                  OR (LEN(local_part) = 1 AND CHARINDEX('.', domain_part) = 2)
                                                                                 THEN '05. INVALID - DUMMY / PLACEHOLDER'
             WHEN e LIKE '%[,;]%' OR CHARINDEX('@', domain_part) > 0             THEN '06. INVALID - MULTIPLE EMAIL DALAM 1 CELL'
@@ -409,7 +409,7 @@ FROM (
                  OR CHARINDEX('.', REVERSE(domain_part)) <= 2
                  OR LEFT(REVERSE(domain_part), CASE WHEN CHARINDEX('.', REVERSE(domain_part)) > 1 THEN CHARINDEX('.', REVERSE(domain_part)) - 1 ELSE 0 END) LIKE '%[^a-z]%'
                                                                                 THEN '08. INVALID - FORMAT EMAIL TIDAK VALID'
-            WHEN domain_part IN ('gmail.com', 'yahoo.com', 'yahoo.co.id', 'hotmail.com', 'outlook.com', 'icloud.com', 'ymail.com', 'live.com')
+            WHEN domain_part IN ('gmail.com', 'yahoo.com', 'yahoo.co.id', 'hotmail.com', 'outlook.com', 'icloud.com', 'ymail.com', 'live.com', 'email.com', 'mail.com')
                                                                                 THEN '11. VALID - FORMAT EMAIL STANDAR'
             WHEN domain_part IN (
                      'gamil.com', 'gmial.com', 'gmal.com', 'gmaill.com', 'gnail.com', 'gimail.com',
