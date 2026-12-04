@@ -2,166 +2,66 @@
    VALIDASI NOMOR HP NASABAH DARI #base_hsbc — TETAP 1 ROW x 3 KOLOM SEJAJAR (FAST)
    ============================================================================
    - Sumber     : #base_hsbc (cif, ZBTENO, ZBTEN2, ZBTEN3; ~3.7 juta baris)
-   - Strategi   : Tetap 1 baris = 3 kolom sejajar (TANPA UNION, TANPA JOIN, TANPA UPDATE,
-                  TANPA nested subquery, TANPA PATINDEX berat).
-                  Jika 1 sel berisi >1 nomor dipisah , ; / | (misal "03177182688/+62818332688"
-                  atau "S:0811367425, P: 0813487297"), bagian ke-2 ikut diekstrak khusus baris tsb.
-   - Tabel      : #hp_raw (sementara, langsung di-drop) -> #stage_hp -> #cif_hp(cif, hp_flag)
+   - Strategi   :
+       * STEP 1A: 95%+ sel bersih (tanpa huruf & tanpa ,;|/(:) langsung lewat fast-path
+                  TRANSLATE 7 karakter ringan di 3 kolom sejajar (nol PATINDEX).
+       * STEP 1B: Khusus ~2-5% sel kotor yg ada label/2 nomor (misal '0816931802(T)0816826911(T)',
+                  'R: 081908959207 L:081283150196', '03177182688/+62818332688',
+                  'S:0811367425, P: 0813487297'), ekstrak bagian ke-1 & ke-2 secara bersih.
+       * STEP 2 : Normalisasi prefix 3 kolom sejajar -> #stage_hp
+                  (00628.., 62628.., 0628.., 6208.., typo +618.. Indo, serta IDD luar negeri).
+       * STEP 3 : Skor 0/1/2 & agregasi unik per CIF -> #cif_hp(cif, hp_flag).
    - Skema Flag :
        * 0 = NULL / KOSONG (ketiga kolom kosong/NULL di semua baris CIF)
-       * 1 = INVALID (telepon kantor/rumah/fax seperti 021xxx / 031xxx / +65 6xxx / +852 2xxx,
-                      kode area saja seperti 021, dummy/urut seperti 0812345678 / 081200000000, E+)
-       * 2 = VALID (setidaknya punya 1 nomor HP Indo / luar negeri yang valid, termasuk nomor cantik
-                    seperti 0895378888888 atau 08155555558 selama bukan seluruh subscriber berulang)
+       * 1 = INVALID (telepon kantor/rumah/fax seperti 021/031/+65 6xxx/+852 2xxx, dummy all-zero
+                      081200000000, urut 0812345678, E+, huruf/simbol tanpa nomor)
+       * 2 = VALID (setidaknya punya 1 nomor HP Indo / luar negeri valid, termasuk nomor cantik
+                    seperti 0817333333, 0811111119, 0818676767, 0895378888888, 08155555558)
    ============================================================================ */
 
 SET NOCOUNT ON;
 
 DROP TABLE IF EXISTS #hp_raw;
+DROP TABLE IF EXISTS #hp_messy;
 DROP TABLE IF EXISTS #stage_hp;
 DROP TABLE IF EXISTS #cif_hp;
 
 
 -- ============================================================================
--- STEP 1A: Bersihkan karakter non-angka pada 3 kolom sejajar (bagian ke-1 jika ada , ; / |)
---          Fast-path mayoritas baris (tanpa huruf & tanpa ,;|/) hanya pakai TRANSLATE 9 karakter.
+-- STEP 1A: Fast-path 95%+ sel bersih pada 3 kolom sejajar (1x scan #base_hsbc, nol PATINDEX)
+--          Sel yg mengandung huruf atau pemisah ,;|/(: diproses khusus di STEP 1B.
 -- ============================================================================
 SELECT
     cif,
 
-    -- Kolom 1: ZBTENO (ambil bagian pertama jika ada pemisah , ; / | di posisi >= 8)
-    CASE WHEN ZBTENO IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = '' THEN 1 ELSE 0 END AS empty1,
-    CASE
-        WHEN ZBTENO IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTENO AS VARCHAR(100)) END) LIKE '%+%'
-             OR LTRIM(CAST(ZBTENO AS VARCHAR(100))) LIKE '00[1-9]%'
-             OR LTRIM(CAST(ZBTENO AS VARCHAR(100))) LIKE '(00[1-9]%'
-        THEN 1 ELSE 0
-    END AS intl1,
-    CASE
-        WHEN ZBTENO IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTENO AS VARCHAR(100)) END) LIKE '%[0-9][Ee][+-][0-9]%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTENO AS VARCHAR(100)) END) LIKE '%FAX%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTENO AS VARCHAR(100)) END) LIKE '%FAKS%'
-        THEN 1 ELSE 0
-    END AS bad1,
+    CASE WHEN ZBTENO IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = ''
+              OR CAST(ZBTENO AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN 1 ELSE 0 END AS empty1,
+    CASE WHEN ZBTENO IS NOT NULL AND CAST(ZBTENO AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/(:]%'
+              AND (ZBTENO LIKE '%+%' OR LTRIM(CAST(ZBTENO AS VARCHAR(100))) LIKE '00[1-9]%') THEN 1 ELSE 0 END AS intl1,
+    CAST(0 AS INT) AS bad1,
     CAST(CASE
-        WHEN ZBTENO IS NULL THEN ''
-        WHEN CAST(ZBTENO AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/]%'
-            THEN REPLACE(TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-(). ', '         '), ' ', '')
-        ELSE REPLACE(TRANSLATE(
-            CASE
-                WHEN CHARINDEX('EXT', UPPER(
-                    CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                         THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                         ELSE CAST(ZBTENO AS VARCHAR(100)) END
-                ), 6) > 0
-                THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('EXT', UPPER(CAST(ZBTENO AS VARCHAR(100))), 6) - 1)
-                WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                THEN LEFT(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                ELSE CAST(ZBTENO AS VARCHAR(100))
-            END,
-            CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-            SPACE(88)
-        ), ' ', '')
+        WHEN ZBTENO IS NULL OR CAST(ZBTENO AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN ''
+        ELSE REPLACE(TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-.) ', '        '), ' ', '')
     END AS VARCHAR(60)) AS d1,
 
-    -- Kolom 2: ZBTEN2
-    CASE WHEN ZBTEN2 IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = '' THEN 1 ELSE 0 END AS empty2,
-    CASE
-        WHEN ZBTEN2 IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTEN2 AS VARCHAR(100)) END) LIKE '%+%'
-             OR LTRIM(CAST(ZBTEN2 AS VARCHAR(100))) LIKE '00[1-9]%'
-             OR LTRIM(CAST(ZBTEN2 AS VARCHAR(100))) LIKE '(00[1-9]%'
-        THEN 1 ELSE 0
-    END AS intl2,
-    CASE
-        WHEN ZBTEN2 IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTEN2 AS VARCHAR(100)) END) LIKE '%[0-9][Ee][+-][0-9]%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTEN2 AS VARCHAR(100)) END) LIKE '%FAX%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTEN2 AS VARCHAR(100)) END) LIKE '%FAKS%'
-        THEN 1 ELSE 0
-    END AS bad2,
+    CASE WHEN ZBTEN2 IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = ''
+              OR CAST(ZBTEN2 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN 1 ELSE 0 END AS empty2,
+    CASE WHEN ZBTEN2 IS NOT NULL AND CAST(ZBTEN2 AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/(:]%'
+              AND (ZBTEN2 LIKE '%+%' OR LTRIM(CAST(ZBTEN2 AS VARCHAR(100))) LIKE '00[1-9]%') THEN 1 ELSE 0 END AS intl2,
+    CAST(0 AS INT) AS bad2,
     CAST(CASE
-        WHEN ZBTEN2 IS NULL THEN ''
-        WHEN CAST(ZBTEN2 AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/]%'
-            THEN REPLACE(TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-(). ', '         '), ' ', '')
-        ELSE REPLACE(TRANSLATE(
-            CASE
-                WHEN CHARINDEX('EXT', UPPER(
-                    CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                         THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                         ELSE CAST(ZBTEN2 AS VARCHAR(100)) END
-                ), 6) > 0
-                THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('EXT', UPPER(CAST(ZBTEN2 AS VARCHAR(100))), 6) - 1)
-                WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                THEN LEFT(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                ELSE CAST(ZBTEN2 AS VARCHAR(100))
-            END,
-            CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-            SPACE(88)
-        ), ' ', '')
+        WHEN ZBTEN2 IS NULL OR CAST(ZBTEN2 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN ''
+        ELSE REPLACE(TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-.) ', '        '), ' ', '')
     END AS VARCHAR(60)) AS d2,
 
-    -- Kolom 3: ZBTEN3
-    CASE WHEN ZBTEN3 IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = '' THEN 1 ELSE 0 END AS empty3,
-    CASE
-        WHEN ZBTEN3 IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTEN3 AS VARCHAR(100)) END) LIKE '%+%'
-             OR LTRIM(CAST(ZBTEN3 AS VARCHAR(100))) LIKE '00[1-9]%'
-             OR LTRIM(CAST(ZBTEN3 AS VARCHAR(100))) LIKE '(00[1-9]%'
-        THEN 1 ELSE 0
-    END AS intl3,
-    CASE
-        WHEN ZBTEN3 IS NULL THEN 0
-        WHEN (CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                   THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                   ELSE CAST(ZBTEN3 AS VARCHAR(100)) END) LIKE '%[0-9][Ee][+-][0-9]%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTEN3 AS VARCHAR(100)) END) LIKE '%FAX%'
-             OR UPPER(CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                           THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                           ELSE CAST(ZBTEN3 AS VARCHAR(100)) END) LIKE '%FAKS%'
-        THEN 1 ELSE 0
-    END AS bad3,
+    CASE WHEN ZBTEN3 IS NULL OR LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) = ''
+              OR CAST(ZBTEN3 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN 1 ELSE 0 END AS empty3,
+    CASE WHEN ZBTEN3 IS NOT NULL AND CAST(ZBTEN3 AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/(:]%'
+              AND (ZBTEN3 LIKE '%+%' OR LTRIM(CAST(ZBTEN3 AS VARCHAR(100))) LIKE '00[1-9]%') THEN 1 ELSE 0 END AS intl3,
+    CAST(0 AS INT) AS bad3,
     CAST(CASE
-        WHEN ZBTEN3 IS NULL THEN ''
-        WHEN CAST(ZBTEN3 AS VARCHAR(100)) NOT LIKE '%[A-Za-z,;|/]%'
-            THEN REPLACE(TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-(). ', '         '), ' ', '')
-        ELSE REPLACE(TRANSLATE(
-            CASE
-                WHEN CHARINDEX('EXT', UPPER(
-                    CASE WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                         THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                         ELSE CAST(ZBTEN3 AS VARCHAR(100)) END
-                ), 6) > 0
-                THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('EXT', UPPER(CAST(ZBTEN3 AS VARCHAR(100))), 6) - 1)
-                WHEN CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-                THEN LEFT(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) - 1)
-                ELSE CAST(ZBTEN3 AS VARCHAR(100))
-            END,
-            CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-            SPACE(88)
-        ), ' ', '')
+        WHEN ZBTEN3 IS NULL OR CAST(ZBTEN3 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%' THEN ''
+        ELSE REPLACE(TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13) + '+-.) ', '        '), ' ', '')
     END AS VARCHAR(60)) AS d3
 INTO #hp_raw
 FROM #base_hsbc
@@ -169,63 +69,92 @@ WHERE cif IS NOT NULL;
 
 
 -- ============================================================================
--- STEP 1B: Khusus baris kecil yg punya nomor ke-2 setelah , ; / | (misal "03177182688/+62818332688")
---          Ambil bagian ke-2 agar jika bagian ke-1 telepon kantor (031/021), bagian ke-2 tetap tercek!
+-- STEP 1B: Khusus ~2-5% sel yg berisi label / multi-nomor (huruf atau , ; | / ( :)
+--          Pisahkan otomatis bagian ke-1 & bagian ke-2 (potong di separator pertama
+--          setelah >= 7 karakter dari digit pertama) lalu masukkan ke #hp_raw.
 -- ============================================================================
+SELECT
+    cif,
+    raw_val,
+    PATINDEX('%[0-9]%', raw_val) AS d0,
+    CASE
+        WHEN PATINDEX('%[0-9]%', raw_val) > 0
+        THEN PATINDEX('%[A-Za-z,;|/(:]%', SUBSTRING(raw_val, PATINDEX('%[0-9]%', raw_val) + 7, 100))
+        ELSE 0
+    END AS sep1
+INTO #hp_messy
+FROM (
+    SELECT cif, LTRIM(RTRIM(TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) AS raw_val
+    FROM #base_hsbc
+    WHERE cif IS NOT NULL AND ZBTENO IS NOT NULL AND CAST(ZBTENO AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%'
+
+    UNION ALL
+
+    SELECT cif, LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) AS raw_val
+    FROM #base_hsbc
+    WHERE cif IS NOT NULL AND ZBTEN2 IS NOT NULL AND CAST(ZBTEN2 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%'
+
+    UNION ALL
+
+    SELECT cif, LTRIM(RTRIM(TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), CHAR(9) + CHAR(10) + CHAR(13), '   '))) AS raw_val
+    FROM #base_hsbc
+    WHERE cif IS NOT NULL AND ZBTEN3 IS NOT NULL AND CAST(ZBTEN3 AS VARCHAR(100)) LIKE '%[A-Za-z,;|/(:]%'
+) m
+WHERE raw_val <> '';
+
+-- Masukkan bagian ke-1 (ke kolom d1) & bagian ke-2 jika ada (ke kolom d2)
 INSERT INTO #hp_raw (cif, empty1, intl1, bad1, d1, empty2, intl2, bad2, d2, empty3, intl3, bad3, d3)
 SELECT
     cif,
-    CASE WHEN s1 = '' THEN 1 ELSE 0 END,
-    CASE WHEN s1 LIKE '%+%' OR LTRIM(s1) LIKE '00[1-9]%' OR LTRIM(s1) LIKE '(00[1-9]%' THEN 1 ELSE 0 END,
-    CASE WHEN s1 LIKE '%[0-9][Ee][+-][0-9]%' OR UPPER(s1) LIKE '%FAX%' OR UPPER(s1) LIKE '%FAKS%' THEN 1 ELSE 0 END,
+    0 AS empty1,
+    CASE WHEN p1 LIKE '%+%' OR LTRIM(p1) LIKE '00[1-9]%' OR LTRIM(p1) LIKE '(00[1-9]%' THEN 1 ELSE 0 END AS intl1,
+    CASE WHEN raw_val LIKE '%[0-9][Ee][+-][0-9]%' OR UPPER(p1) LIKE '%FAX%' OR UPPER(p1) LIKE '%FAKS%' THEN 1 ELSE 0 END AS bad1,
     CAST(REPLACE(TRANSLATE(
-        CASE WHEN CHARINDEX('/', TRANSLATE(s1, ',;|', '///'), 8) > 0 THEN LEFT(s1, CHARINDEX('/', TRANSLATE(s1, ',;|', '///'), 8) - 1) ELSE s1 END,
-        CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-        SPACE(88)
-    ), ' ', '') AS VARCHAR(60)),
+        p1,
+        ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+        SPACE(85)
+    ), ' ', '') AS VARCHAR(60)) AS d1,
 
-    CASE WHEN s2 = '' THEN 1 ELSE 0 END,
-    CASE WHEN s2 LIKE '%+%' OR LTRIM(s2) LIKE '00[1-9]%' OR LTRIM(s2) LIKE '(00[1-9]%' THEN 1 ELSE 0 END,
-    CASE WHEN s2 LIKE '%[0-9][Ee][+-][0-9]%' OR UPPER(s2) LIKE '%FAX%' OR UPPER(s2) LIKE '%FAKS%' THEN 1 ELSE 0 END,
-    CAST(REPLACE(TRANSLATE(
-        CASE WHEN CHARINDEX('/', TRANSLATE(s2, ',;|', '///'), 8) > 0 THEN LEFT(s2, CHARINDEX('/', TRANSLATE(s2, ',;|', '///'), 8) - 1) ELSE s2 END,
-        CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-        SPACE(88)
-    ), ' ', '') AS VARCHAR(60)),
+    CASE WHEN p2 = '' THEN 1 ELSE 0 END AS empty2,
+    CASE WHEN p2 LIKE '%+%' OR LTRIM(p2) LIKE '00[1-9]%' OR LTRIM(p2) LIKE '(00[1-9]%' THEN 1 ELSE 0 END AS intl2,
+    CASE WHEN p2 LIKE '%[0-9][Ee][+-][0-9]%' OR UPPER(p2) LIKE '%FAX%' OR UPPER(p2) LIKE '%FAKS%' THEN 1 ELSE 0 END AS bad2,
+    CAST(CASE
+        WHEN p2 = '' THEN ''
+        ELSE REPLACE(TRANSLATE(
+            p2,
+            ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+            SPACE(85)
+        ), ' ', '')
+    END AS VARCHAR(60)) AS d2,
 
-    CASE WHEN s3 = '' THEN 1 ELSE 0 END,
-    CASE WHEN s3 LIKE '%+%' OR LTRIM(s3) LIKE '00[1-9]%' OR LTRIM(s3) LIKE '(00[1-9]%' THEN 1 ELSE 0 END,
-    CASE WHEN s3 LIKE '%[0-9][Ee][+-][0-9]%' OR UPPER(s3) LIKE '%FAX%' OR UPPER(s3) LIKE '%FAKS%' THEN 1 ELSE 0 END,
-    CAST(REPLACE(TRANSLATE(
-        CASE WHEN CHARINDEX('/', TRANSLATE(s3, ',;|', '///'), 8) > 0 THEN LEFT(s3, CHARINDEX('/', TRANSLATE(s3, ',;|', '///'), 8) - 1) ELSE s3 END,
-        CHAR(9) + CHAR(10) + CHAR(13) + ' !"#$%&''()*+,-./:;<=>?@[\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
-        SPACE(88)
-    ), ' ', '') AS VARCHAR(60))
+    1 AS empty3, 0 AS intl3, 0 AS bad3, CAST('' AS VARCHAR(60)) AS d3
 FROM (
     SELECT
         cif,
-        CASE WHEN ZBTENO IS NOT NULL AND CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) > 0
-             THEN LTRIM(RTRIM(SUBSTRING(CAST(ZBTENO AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTENO AS VARCHAR(100)), ',;|', '///'), 8) + 1, 100)))
-             ELSE '' END AS s1,
-        CASE WHEN ZBTEN2 IS NOT NULL AND CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-             THEN LTRIM(RTRIM(SUBSTRING(CAST(ZBTEN2 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN2 AS VARCHAR(100)), ',;|', '///'), 8) + 1, 100)))
-             ELSE '' END AS s2,
-        CASE WHEN ZBTEN3 IS NOT NULL AND CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) > 0
-             THEN LTRIM(RTRIM(SUBSTRING(CAST(ZBTEN3 AS VARCHAR(100)), CHARINDEX('/', TRANSLATE(CAST(ZBTEN3 AS VARCHAR(100)), ',;|', '///'), 8) + 1, 100)))
-             ELSE '' END AS s3
-    FROM #base_hsbc
-    WHERE cif IS NOT NULL
-      AND (
-          (ZBTENO IS NOT NULL AND CAST(ZBTENO AS VARCHAR(100)) LIKE '%[,;|/]%')
-          OR (ZBTEN2 IS NOT NULL AND CAST(ZBTEN2 AS VARCHAR(100)) LIKE '%[,;|/]%')
-          OR (ZBTEN3 IS NOT NULL AND CAST(ZBTEN3 AS VARCHAR(100)) LIKE '%[,;|/]%')
-      )
-) sp
-WHERE s1 <> '' OR s2 <> '' OR s3 <> '';
+        raw_val,
+        CASE
+            WHEN d0 > 0 AND sep1 > 0 THEN LEFT(raw_val, d0 + 6 + sep1 - 1)
+            ELSE raw_val
+        END AS p1,
+        CASE
+            WHEN d0 > 0 AND sep1 > 0 AND PATINDEX('%[0-9]%', SUBSTRING(raw_val, d0 + 6 + sep1, 100)) > 0
+            THEN CASE
+                WHEN PATINDEX('%[A-Za-z,;|/(:]%', SUBSTRING(SUBSTRING(raw_val, d0 + 6 + sep1, 100), PATINDEX('%[0-9]%', SUBSTRING(raw_val, d0 + 6 + sep1, 100)) + 7, 100)) > 0
+                THEN LEFT(SUBSTRING(raw_val, d0 + 6 + sep1, 100),
+                          PATINDEX('%[0-9]%', SUBSTRING(raw_val, d0 + 6 + sep1, 100)) + 6
+                          + PATINDEX('%[A-Za-z,;|/(:]%', SUBSTRING(SUBSTRING(raw_val, d0 + 6 + sep1, 100), PATINDEX('%[0-9]%', SUBSTRING(raw_val, d0 + 6 + sep1, 100)) + 7, 100)) - 1)
+                ELSE SUBSTRING(raw_val, d0 + 6 + sep1, 100)
+            END
+            ELSE ''
+        END AS p2
+    FROM #hp_messy
+) split_m;
+
+DROP TABLE IF EXISTS #hp_messy;
 
 
 -- ============================================================================
--- STEP 2: Normalisasi prefix 3 kolom sejajar (00628.., 62628.., 0628.., IDD) -> #stage_hp
+-- STEP 2: Normalisasi prefix 3 kolom sejajar (00628.., 62628.., 0628.., typo +618.., IDD) -> #stage_hp
 -- ============================================================================
 SELECT
     cif,
@@ -245,6 +174,10 @@ SELECT
         WHEN d1 LIKE '062[1-9]%'                                THEN '0' + SUBSTRING(d1, 4, 50)
         WHEN d1 LIKE '620[1-9]%' AND LEN(d1) >= 9               THEN '0' + SUBSTRING(d1, 4, 50)
         WHEN d1 LIKE '62[1-9]%'  AND LEN(d1) >= 9               THEN '0' + SUBSTRING(d1, 3, 50)
+        -- Typo kode negara +61 utk HP Indo (misal +6181295800477; telp Australia max 11 digit & tidak ada +61 81)
+        WHEN d1 LIKE '6108[1-9]%' AND LEN(d1) BETWEEN 13 AND 16 THEN '0' + SUBSTRING(d1, 4, 50)
+        WHEN d1 LIKE '618[1-9]%'  AND (LEN(d1) BETWEEN 12 AND 15 OR (LEN(d1) = 11 AND d1 LIKE '6181[1-9]%'))
+                                                                THEN '0' + SUBSTRING(d1, 3, 50)
         WHEN intl1 = 0 AND d1 LIKE '008[1-9]%'
              AND d1 NOT LIKE '0081[03789]%' AND d1 NOT LIKE '0082[012]%'
              AND d1 NOT LIKE '0085[23]%'    AND d1 NOT LIKE '0086%' AND d1 NOT LIKE '00886%'
@@ -282,6 +215,9 @@ SELECT
         WHEN d2 LIKE '062[1-9]%'                                THEN '0' + SUBSTRING(d2, 4, 50)
         WHEN d2 LIKE '620[1-9]%' AND LEN(d2) >= 9               THEN '0' + SUBSTRING(d2, 4, 50)
         WHEN d2 LIKE '62[1-9]%'  AND LEN(d2) >= 9               THEN '0' + SUBSTRING(d2, 3, 50)
+        WHEN d2 LIKE '6108[1-9]%' AND LEN(d2) BETWEEN 13 AND 16 THEN '0' + SUBSTRING(d2, 4, 50)
+        WHEN d2 LIKE '618[1-9]%'  AND (LEN(d2) BETWEEN 12 AND 15 OR (LEN(d2) = 11 AND d2 LIKE '6181[1-9]%'))
+                                                                THEN '0' + SUBSTRING(d2, 3, 50)
         WHEN intl2 = 0 AND d2 LIKE '008[1-9]%'
              AND d2 NOT LIKE '0081[03789]%' AND d2 NOT LIKE '0082[012]%'
              AND d2 NOT LIKE '0085[23]%'    AND d2 NOT LIKE '0086%' AND d2 NOT LIKE '00886%'
@@ -319,6 +255,9 @@ SELECT
         WHEN d3 LIKE '062[1-9]%'                                THEN '0' + SUBSTRING(d3, 4, 50)
         WHEN d3 LIKE '620[1-9]%' AND LEN(d3) >= 9               THEN '0' + SUBSTRING(d3, 4, 50)
         WHEN d3 LIKE '62[1-9]%'  AND LEN(d3) >= 9               THEN '0' + SUBSTRING(d3, 3, 50)
+        WHEN d3 LIKE '6108[1-9]%' AND LEN(d3) BETWEEN 13 AND 16 THEN '0' + SUBSTRING(d3, 4, 50)
+        WHEN d3 LIKE '618[1-9]%'  AND (LEN(d3) BETWEEN 12 AND 15 OR (LEN(d3) = 11 AND d3 LIKE '6181[1-9]%'))
+                                                                THEN '0' + SUBSTRING(d3, 3, 50)
         WHEN intl3 = 0 AND d3 LIKE '008[1-9]%'
              AND d3 NOT LIKE '0081[03789]%' AND d3 NOT LIKE '0082[012]%'
              AND d3 NOT LIKE '0085[23]%'    AND d3 NOT LIKE '0086%' AND d3 NOT LIKE '00886%'
@@ -364,19 +303,17 @@ FROM (
         MAX(CASE
             WHEN empty1 = 1 THEN 0
             WHEN bad1 = 1 OR hp1 = '' OR hp1 LIKE '%[^0-9]%' OR LEN(hp1) < 10 OR LEN(hp1) > 15 THEN 1
-            -- Dummy hanya jika SELURUH digit sama, atau angka urut penuh (nomor cantik 0895378888888 / 08155555558 tetap LOLOS)
             WHEN (LEFT(hp1, 1) = RIGHT(hp1, 1) AND REPLACE(hp1, LEFT(hp1, 1), '') = '')
                  OR hp1 LIKE '%12345678%' OR hp1 LIKE '%23456789%' OR hp1 LIKE '%98765432%' OR hp1 LIKE '%87654321%'
                  OR hp1 IN ('0812345678', '08123456789', '081234567890', '0898765432', '08987654321', '089876543210') THEN 1
             WHEN LEFT(hp1, 1) = '0' THEN
                 CASE
                     WHEN hp1 NOT LIKE '08[1-9][0-9]%' OR LEN(hp1) NOT BETWEEN 10 AND 14 THEN 1
-                    -- Invalid jika SELURUH digit selain prefix provider (posisi 5 dst.) sama semua (misal 081200000000 / 081288888888)
-                    WHEN SUBSTRING(hp1, 5, 1) = RIGHT(hp1, 1) AND REPLACE(SUBSTRING(hp1, 5, 20), SUBSTRING(hp1, 5, 1), '') = '' THEN 1
+                    -- shortcut: hanya tolak subscriber all-zero (081200000000) agar nomor cantik VIP (misal 0817333333) tetap valid
+                    WHEN SUBSTRING(hp1, 5, 20) NOT LIKE '%[^0]%' THEN 1
                     ELSE 2
                 END
-            -- Luar negeri: tolak jika seluruh digit subscriber setelah kode negara sama semua (misal +65 99999999 / +65 90000000)
-            WHEN SUBSTRING(hp1, 4, 1) = RIGHT(hp1, 1) AND REPLACE(SUBSTRING(hp1, 4, 20), SUBSTRING(hp1, 4, 1), '') = '' THEN 1
+            WHEN SUBSTRING(hp1, 4, 20) NOT LIKE '%[^0]%' THEN 1
             WHEN hp1 LIKE '65%'  THEN CASE WHEN hp1 LIKE '65[89]%'       AND LEN(hp1) = 10             THEN 2 ELSE 1 END
             WHEN hp1 LIKE '60%'  THEN CASE WHEN hp1 LIKE '601[0-9]%'     AND LEN(hp1) BETWEEN 11 AND 12 THEN 2 ELSE 1 END
             WHEN hp1 LIKE '852%' THEN CASE WHEN hp1 LIKE '852[456789]%'  AND LEN(hp1) = 11             THEN 2 ELSE 1 END
@@ -410,10 +347,10 @@ FROM (
             WHEN LEFT(hp2, 1) = '0' THEN
                 CASE
                     WHEN hp2 NOT LIKE '08[1-9][0-9]%' OR LEN(hp2) NOT BETWEEN 10 AND 14 THEN 1
-                    WHEN SUBSTRING(hp2, 5, 1) = RIGHT(hp2, 1) AND REPLACE(SUBSTRING(hp2, 5, 20), SUBSTRING(hp2, 5, 1), '') = '' THEN 1
+                    WHEN SUBSTRING(hp2, 5, 20) NOT LIKE '%[^0]%' THEN 1
                     ELSE 2
                 END
-            WHEN SUBSTRING(hp2, 4, 1) = RIGHT(hp2, 1) AND REPLACE(SUBSTRING(hp2, 4, 20), SUBSTRING(hp2, 4, 1), '') = '' THEN 1
+            WHEN SUBSTRING(hp2, 4, 20) NOT LIKE '%[^0]%' THEN 1
             WHEN hp2 LIKE '65%'  THEN CASE WHEN hp2 LIKE '65[89]%'       AND LEN(hp2) = 10             THEN 2 ELSE 1 END
             WHEN hp2 LIKE '60%'  THEN CASE WHEN hp2 LIKE '601[0-9]%'     AND LEN(hp2) BETWEEN 11 AND 12 THEN 2 ELSE 1 END
             WHEN hp2 LIKE '852%' THEN CASE WHEN hp2 LIKE '852[456789]%'  AND LEN(hp2) = 11             THEN 2 ELSE 1 END
@@ -447,10 +384,10 @@ FROM (
             WHEN LEFT(hp3, 1) = '0' THEN
                 CASE
                     WHEN hp3 NOT LIKE '08[1-9][0-9]%' OR LEN(hp3) NOT BETWEEN 10 AND 14 THEN 1
-                    WHEN SUBSTRING(hp3, 5, 1) = RIGHT(hp3, 1) AND REPLACE(SUBSTRING(hp3, 5, 20), SUBSTRING(hp3, 5, 1), '') = '' THEN 1
+                    WHEN SUBSTRING(hp3, 5, 20) NOT LIKE '%[^0]%' THEN 1
                     ELSE 2
                 END
-            WHEN SUBSTRING(hp3, 4, 1) = RIGHT(hp3, 1) AND REPLACE(SUBSTRING(hp3, 4, 20), SUBSTRING(hp3, 4, 1), '') = '' THEN 1
+            WHEN SUBSTRING(hp3, 4, 20) NOT LIKE '%[^0]%' THEN 1
             WHEN hp3 LIKE '65%'  THEN CASE WHEN hp3 LIKE '65[89]%'       AND LEN(hp3) = 10             THEN 2 ELSE 1 END
             WHEN hp3 LIKE '60%'  THEN CASE WHEN hp3 LIKE '601[0-9]%'     AND LEN(hp3) BETWEEN 11 AND 12 THEN 2 ELSE 1 END
             WHEN hp3 LIKE '852%' THEN CASE WHEN hp3 LIKE '852[456789]%'  AND LEN(hp3) = 11             THEN 2 ELSE 1 END
